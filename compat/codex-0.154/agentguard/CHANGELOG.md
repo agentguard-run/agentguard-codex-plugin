@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.7.10 (2026-12-04)
+
+- Memory held under your agent sessions (see the README section of that name). While a session is open the worker watches the processes started under your Claude Code and Codex sessions. One whose memory climbs for two straight minutes is named once in a desktop notice (macOS), in red on the band and in the `/agentguard` pane; a large steady one is listed in the pane only, while the computer is short of memory. Each has a Stop line in the pane: two presses send that one process an ordinary quit request, once, after the worker has checked it is still the program you were shown. Nothing is stopped automatically and nothing stronger is ever sent. Only the program and, where certain, its script name are shown; arguments never leave the worker. `AGENTGUARD_GROWTH_WATCH=0` turns it off. Free on every plan.
+- New program `runtime/growth-stop.cjs <process number> <name>`: the pane's Stop line runs it, and you can run it yourself. It can name only a process on the list.
+- When there is no safe cache folder for the machine reading (a full disk, or a shared temporary folder others can rewrite), the status program still reads memory, swap and disk, without a cache, so the low-disk part is not lost when it matters most. A shared temporary folder is used only if it has the sticky bit.
+- The README says the band shows the plan limits your Claude plan reports: a plan with a 5-hour window shows it, a plan without one shows weekly only.
+- Runs Burn `^0.7.4`.
+
 ## 0.7.9 (2026-12-04)
 
 - The status band shows this machine: `N% memory free` always (macOS and Linux), `swap N GB` when swap is heavy, and `disk N GB free` first when free disk is low. Memory turns yellow at 15% available and red at 10%. The reading comes from Burn 0.7.3 (`readStatusMachine`); the plugin rebuilds it from checked values before the band draws it, and shows nothing extra where the installed Burn is older.

@@ -19,7 +19,10 @@ import {quickModels, nextCheaperQuickModel, switchNotice} from './quick-models.m
 // prints JSON. One more program runs only on the person's own press of Switch
 // in the pane, while an older worker is deciding: `node <plugin>/runtime/
 // worker-switch.cjs request`, which leaves a note asking for this version's
-// worker to take over. The module opens no network connection and sends nothing.
+// worker to take over. And one runs only on the person's second press of a Stop
+// line in the pane's memory list: `node <plugin>/runtime/growth-stop.cjs <pid> <name>`,
+// which asks the worker to send that one listed process an ordinary stop request.
+// The module opens no network connection and sends nothing.
 
 const PANE = 'agentguard'
 const REFRESH_MS = 20000
@@ -47,6 +50,9 @@ const SECONDS_PER_ROW = 0.0007
 const tooLargeToCheckHere = (rows) => (rows || 0) * SECONDS_PER_ROW * 1000 > MAX_CHECK_MS * 0.8
 let switching = false        // the person's switch request is being written
 let switchFailed = false     // that request could not be written
+let stopArmed = null         // { pid, name } of the listing whose Stop line was pressed once; a second press on that same listing sends
+let stopSending = false      // a stop request is with the worker
+let stopAnswer = null        // { pid, name, ok, reason } from the last stop request
 // A worker reads its ledger when it starts: about 21 microseconds a row, measured on 434,000 rows.
 const START_SECONDS_PER_ROW = 0.000021
 let busy = false
@@ -174,7 +180,8 @@ function resets(at) {
   return time.toDateString() === new Date().toDateString() ? hours : MONTHS[time.getMonth()] + ' ' + time.getDate() + ', ' + hours
 }
 
-// The highest plan limit Claude Code reports, such as the five-hour one
+// The highest plan limit Claude Code reports. Plans differ: some have a 5-hour
+// window and some weekly only; a window the host does not report is never assumed.
 function planUsed() {
   let best = null
   for (const limit of (usage && usage.rateLimits) || []) {
@@ -268,6 +275,78 @@ const SWITCH_REASON = {
   new_worker_did_not_start: 'this version\'s worker did not start. The next call starts one.',
 }
 
+// Processes under agent sessions that keep growing, or hold a lot while memory
+// is short, as the worker's watch last wrote them. Display only.
+function memoryList() {
+  const list = status && status.growth && status.growth.findings
+  return Array.isArray(list) ? list : []
+}
+
+function minutes(ms) {
+  if (typeof ms !== 'number' || !(ms > 0)) return 'a few minutes'
+  const count = Math.max(1, Math.round(ms / 60000))
+  return count + (count === 1 ? ' minute' : ' minutes')
+}
+
+// An armed Stop line stays armed only while the very listing that was pressed is still shown: same process, same name.
+function armed(item) {
+  return Boolean(stopArmed && item && stopArmed.pid === item.pid && stopArmed.name === item.name)
+}
+
+function gigabytes(bytes) {
+  const value = bytes / 1073741824
+  return (value >= 10 ? String(Math.round(value)) : value.toFixed(1)) + ' GB'
+}
+
+// The band names a process only while it is climbing. One that is large and
+// steady is in the pane and never on the band.
+function growingPart() {
+  const growing = memoryList().filter((item) => item.status === 'growing')
+  if (!growing.length) return null
+  const top = growing[0]
+  return { text: ' · ' + top.name + ' growing, ' + gigabytes(top.sizeBytes) + (growing.length > 1 ? ' (+' + (growing.length - 1) + ')' : '') + ' · /agentguard', color: 'red', bold: true }
+}
+
+function memoryLines() {
+  const list = memoryList()
+  if (!list.length && !stopAnswer) return []
+  const lines = [{ text: ' ' }, { text: 'Memory held under your agent sessions', bold: true }]
+  for (const item of list) {
+    const what = item.status === 'stop_sent' ? 'was asked to stop and is still running. Nothing stronger is sent; close it yourself if it stays.'
+      : item.status === 'growing' ? 'is growing: up ' + gigabytes(item.grewBytes) + ' in ' + minutes(item.grewOverMs) + '.'
+      : item.origin === 'grew' ? 'grew fast earlier and is holding steady now.' : 'is large and steady. Listed because this computer is short of memory.'
+    lines.push({ text: item.name + ' (process ' + item.pid + '), ' + gigabytes(item.sizeBytes) + ', ' + what, color: item.status === 'growing' ? 'red' : 'yellow' })
+  }
+  if (list.some((item) => item.status !== 'stop_sent')) lines.push({ text: 'Nothing is stopped unless you choose a Stop line below and press it twice. A stop is an ordinary quit request to that one process.', dim: true })
+  if (stopAnswer) lines.push({ text: stopAnswer.ok ? 'Asked ' + (stopAnswer.name || 'process ' + stopAnswer.pid) + ' to stop.' : 'Not stopped: ' + stopAnswer.reason, color: stopAnswer.ok ? 'green' : 'yellow' })
+  return lines
+}
+
+// The person's second press of a Stop line: one run of the plugin's own
+// program, which asks the worker. Awaited by the handler.
+async function pressStop($, pid) {
+  const shown = memoryList().find((item) => item.pid === pid && item.status !== 'stop_sent')
+  if (stopSending || !shown) return
+  if (!armed(shown)) {
+    stopArmed = { pid, name: shown.name }
+    stopAnswer = null
+    $.ui.invalidate('ui.render')
+    return
+  }
+  stopArmed = null
+  stopSending = true
+  $.ui.invalidate('ui.render')
+  try {
+    const run = await $.process.run(['node', $.plugin.root + '/runtime/growth-stop.cjs', String(pid), shown.name], { timeoutMs: 10000 })
+    const answer = JSON.parse(run.stdout)
+    stopAnswer = { pid, name: typeof answer.name === 'string' ? answer.name : null, ok: answer.ok === true, reason: typeof answer.reason === 'string' ? answer.reason.slice(0, 200) : 'the worker did not answer.' }
+  } catch {
+    stopAnswer = { pid, name: null, ok: false, reason: 'the request could not be sent.' }
+  }
+  stopSending = false
+  await refresh($, false)
+}
+
 function ledgerRows() {
   const ledger = status && status.ledger && status.ledger.ledger
   return ledger && typeof ledger.entries === 'number' && ledger.entries > 0 ? ledger.entries : null
@@ -290,6 +369,8 @@ function signedPart() {
 // The band: the shared formatter's parts with the ledger's part before the
 // /agentguard hint. A terminal too narrow for both keeps the limits.
 function bandParts(width) {
+  const growing = growingPart()
+  if (growing && width - growing.text.length >= 40) return [...formattedStatus(width - growing.text.length).parts.filter((part) => !(typeof part.text === 'string' && part.text.includes('/agentguard'))), growing]
   const extra = signedPart()
   if (!extra || width - extra.text.length < 60) return formattedStatus(width).parts
   const parts = formattedStatus(width - extra.text.length).parts.slice()
@@ -368,6 +449,7 @@ function paneLines() {
   const share = subShare()
   if (share !== null) lines.push({ text: 'Since this session opened: ' + compact(live.main) + ' tokens in the main conversation, ' + compact(live.sub) + ' in sub-agents (' + share + '%)' })
   for (const line of formattedStatus().panel) lines.push({text: line, dim: true})
+  for (const line of memoryLines()) lines.push(line)
   lines.push({text: 'Main chat model: ' + (currentModel || 'unavailable') + '. Choose a model below to fill the prompt, then press Enter.', dim: true})
   lines.push({ text: ' ' })
   lines.push({ text: 'Launches, asks and stops, newest first (each one a signed row)', bold: true })
@@ -496,6 +578,8 @@ async function refresh($, verify) {
     if (answer && answer.ok) {
       status = answer
       failed = false
+      // Any refresh, the automatic one too: a listing that is gone or renamed is no longer the one that was pressed.
+      if (stopArmed && !memoryList().some((item) => item.status !== 'stop_sent' && armed(item))) stopArmed = null
     } else failed = true
     stale = false
   } catch {
@@ -526,6 +610,8 @@ function newSession(id) {
   verifyFailed = false
   switching = false
   switchFailed = false
+  stopArmed = null
+  stopAnswer = null
   stamps.clear()
   usageSamples = []
   usage = null
@@ -682,11 +768,17 @@ export function register(on, options = {}) {
         Box({
           flexDirection: 'column',
           children: [
-            Button({ key: 'refresh', label: 'Refresh', hotkey: 'r', plain: true, onPress: () => refresh($, false) }),
+            Button({ key: 'refresh', label: 'Refresh', hotkey: 'r', plain: true, onPress: () => { stopArmed = null; return refresh($, false) } }),
             Button({ key: 'verify', label: 'Verify signatures', hotkey: 'v', plain: true, onPress: () => refresh($, 'pressed') }),
             // Offered only while an older worker is the one deciding
             ...(canSwitch() ? [Button({ key: 'switch', label: 'Switch this machine to ' + olderWorker().plugin, hotkey: 'w', plain: true, onPress: () => askSwitch($) })] : []),
-            Button({ key: 'close', label: 'Close', hotkey: 'c', plain: true, onPress: () => { detailsOpen = false; return $.ui.close({ id: PANE }) } }),
+            // One Stop line per listed process. The first press arms it and says so; the second sends.
+            ...memoryList().filter((item) => item.status !== 'stop_sent').map((item) => Button({
+              key: 'stop:' + item.pid, plain: true,
+              label: stopSending ? 'Asking the worker…' : armed(item) ? 'Press again to stop ' + item.name + ' (process ' + item.pid + ')' : 'Stop ' + item.name + ' (process ' + item.pid + ', ' + gigabytes(item.sizeBytes) + ')',
+              onPress: () => pressStop($, item.pid),
+            })),
+            Button({ key: 'close', label: 'Close', hotkey: 'c', plain: true, onPress: () => { detailsOpen = false; stopArmed = null; return $.ui.close({ id: PANE }) } }),
           ],
         }),
       ],

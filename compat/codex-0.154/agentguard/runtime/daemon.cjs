@@ -4,13 +4,13 @@ const path = require('node:path');
 const { locations, writeWorkerPid } = require('./common.cjs');
 const { ensurePrivateIpc, readPrivate, writeMessage } = require('./client.cjs');
 const loc = locations();
-let watcher, idle, rescan, engine, health, live, heartbeats, heartbeatTimer, teamCaps, stopPromise, draining = false, stopped = false;
+let watcher, idle, rescan, engine, health, live, heartbeats, heartbeatTimer, teamCaps, growth, stopPromise, draining = false, stopped = false;
 function ownsWorker() {
   try { return readPrivate(loc.lock) === String(process.pid); } catch { return false; }
 }
 function stop(responsePath) {
   if (stopPromise) return stopPromise;
-  stopped = true; clearTimeout(idle); clearInterval(rescan); clearInterval(heartbeatTimer); heartbeats?.stop(); watcher?.close();
+  stopped = true; clearTimeout(idle); clearInterval(rescan); clearInterval(heartbeatTimer); heartbeats?.stop(); watcher?.close(); growth?.stop();
   stopPromise = (async () => {
     let timer;
     try {
@@ -48,6 +48,8 @@ async function main() {
   teamCaps = new (require('./team-caps.cjs').TeamCapsClient)({data: loc.data});
   engine.attachTeamCaps(teamCaps);
   live = new (require('./live-sessions.cjs').LiveSessions)({data: loc.data});
+  // The memory watch: display and one-tap stop only. A Burn without it, or any failure to load, leaves it off.
+  try { growth = require('./growth-watch.cjs').createGrowthWatch({burn: require('./dependencies.cjs').loadDependency('@agentguard-run/burn'), data: loc.data}); } catch { growth = undefined; }
   const starts = new Map();
   function loadOrg(sessionId) { engine.clearSessionFailure(sessionId, 'org'); try { engine.context({sessionId}); } catch { engine.orgPolicyDigests?.delete(sessionId); } }
   heartbeats = new (require('./seat-heartbeat.cjs').SeatHeartbeatScheduler)({data: loc.data, isLive: id => live.confirmHost(id),
@@ -86,6 +88,8 @@ async function main() {
       for (const id of live.ids()) heartbeats.observe(id, policy);
     } catch {}
     void heartbeats.tick().catch(() => {}); void live.persist().catch(() => {}); teamCaps.tick(live.ids());
+    // Runs only while a session is live; its sampling is asynchronous and never waits in this loop.
+    try { growth?.sync(live.ids().length > 0); } catch {}
   }, 1000);
   async function drain() {
     if (draining || stopped) return;
@@ -125,6 +129,13 @@ async function main() {
           if (!id) { writeMessage(output, {error: 'Use a session id or all.'}); continue; }
           engine.clearOrigins(id).then(result => writeMessage(output, result))
             .catch(() => writeMessage(output, {error: 'Clear unavailable. The mark is unchanged.'}));
+          continue;
+        }
+        if (message.control === 'growth-stop') {
+          // The person's own choice, from the pane or their terminal. Answered later; the drain never waits on it.
+          const refused = {ok: false, outcome: 'refused', reason: 'The memory watch is not running.'};
+          if (!growth) { writeMessage(output, refused); continue; }
+          void growth.stopProcess(Number(message.pid), message.name).then(result => writeMessage(output, result)).catch(() => { try { writeMessage(output, refused); } catch {} });
           continue;
         }
         if (message.control === 'effective-license') {

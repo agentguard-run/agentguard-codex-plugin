@@ -250,6 +250,74 @@ test('past the session token limit the pane and the band both say so instead of 
   assert.match(await h.pane(),/Tokens: 24B\. This session passed its 5B token limit\. Watching only, so nothing waits\./);
 });
 
+// Some Claude plans report a 5-hour window and some report weekly limits only.
+// The band shows what the host reports and never assumes or fills in a 5-hour
+// number: absent means absent.
+const FIVE_HOUR=/5-hour|5 horas|\b5h\b|five/i;
+async function bandAt(h,columns){
+  const flatten=node=>typeof node==='string'?node:(node?.props?.children??[]).map(flatten).join('');
+  return flatten(await h.fire('ui.render',{component:'AbovePrompt',props:{bodyColumns:columns}}));
+}
+
+test('a plan with no 5-hour window shows weekly only, at every width and in the panel', async t=>{
+  const h=await liveHarness(t);
+  const reset=h.state.usage.rateLimits[0].resetsAt;
+  h.state.usage={rateLimits:[{kind:'seven_day',percentUsed:41,resetsAt:reset}]};
+  await h.fire('session.start',{surface:'terminal',isInteractive:true});
+  assert.match(await h.line(),/weekly 41%/);
+  for(const columns of [40,60,80,120,200]){
+    const band=await bandAt(h,columns);
+    assert.doesNotMatch(band,FIVE_HOUR,`no 5-hour label at ${columns} columns`);
+  }
+  const pane=await h.pane();
+  assert.ok(pane.includes('41% (weekly)'));
+  assert.doesNotMatch(pane,FIVE_HOUR);
+  // The generated formatter on its own, short labels included.
+  const {formatStatusFields}=await import(pathToFileURL(path.resolve(__dirname,'../live/generated/status-fields.mjs')));
+  const now=Date.now(), burn={mode:'enforce',burst:{count:2,limit:40},sustained:{count:0,limit:40},tokens:{used:686e6,limit:5e9}};
+  for(const lang of ['en','es','pt'])for(const width of [30,60,80,200]){
+    const out=formatStatusFields({now,burn,lang,width,windows:[{name:'seven_day',usedPercent:41,resetsAt:now+86400000,observedAt:now,source:'claude-statusline'}]});
+    assert.doesNotMatch(out.text,FIVE_HOUR,`${lang} ${width}`);
+    assert.doesNotMatch(out.panel.join('\n'),FIVE_HOUR,`${lang} ${width} panel`);
+  }
+});
+
+test('a plan with a 5-hour window shows it, and a plan that stops reporting it drops it', async t=>{
+  const h=await liveHarness(t);
+  const reset=h.state.usage.rateLimits[0].resetsAt;
+  h.state.usage={rateLimits:[{kind:'five_hour',percentUsed:64,resetsAt:reset}]};
+  await h.fire('session.start',{surface:'terminal',isInteractive:true});
+  assert.match(await h.line(),/5-hour 64%/);
+  assert.match(await bandAt(h,60),/5h 64%/);
+  assert.ok((await h.pane()).includes('64% (5-hour)'));
+  // Both reported: the band leads with the higher one, the panel lists both.
+  h.state.usage={rateLimits:[{kind:'five_hour',percentUsed:64,resetsAt:reset},{kind:'seven_day',percentUsed:30,resetsAt:reset}]};
+  h.advance(20000);await h.tick();
+  assert.match(await h.line(),/5-hour 64%/);
+  for(const value of ['64% (5-hour)','30% (weekly)'])assert.ok((await h.pane()).includes(value),value);
+  // The next reading has weekly only: the 5-hour figure is gone, not kept.
+  h.state.usage={rateLimits:[{kind:'seven_day',percentUsed:31,resetsAt:reset}]};
+  h.advance(20000);await h.tick();
+  assert.match(await h.line(),/weekly 31%/);
+  assert.doesNotMatch(await h.line(),FIVE_HOUR);
+  assert.doesNotMatch(await h.pane(),FIVE_HOUR);
+});
+
+test('with no plan limit reported the band has no limit section and nothing throws', async t=>{
+  for(const usage of [{rateLimits:[]},{},null,{rateLimits:undefined}]){
+    const h=await liveHarness(t);
+    h.state.usage=usage;
+    await h.fire('session.start',{surface:'terminal',isInteractive:true});
+    h.advance(20000);await h.tick();
+    const line=await h.line(), pane=await h.pane();
+    assert.match(line,/tokens 100 of 1B/,JSON.stringify(usage));
+    assert.doesNotMatch(line,/%/,JSON.stringify(usage));
+    assert.doesNotMatch(line,/weekly|5-hour|\b5h\b/,JSON.stringify(usage));
+    assert.doesNotMatch(pane,/Plan usage:/,JSON.stringify(usage));
+    assert.equal(h.state.suggestions.length,0);
+  }
+});
+
 test('the band draws this machine\'s low disk, memory and heavy swap when the status answer carries them, and nothing when it does not', async t=>{
   const answer=machine=>({ok:true,burn:{mode:'enforce',burst:{count:2,limit:40},sustained:{count:0,limit:40},tokens:{used:100,limit:1e9}},...(machine?{machine}:{})});
   const run=async machine=>{

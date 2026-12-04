@@ -170,10 +170,23 @@ function machineShape(value) {
 // and must create neither on a fresh machine, so the reading's small cache
 // lives in a folder of its own under the system's temporary folder: made
 // private to this user, and used only if it is a real folder this user owns
-// that nobody else can write. Anything else, and there is no machine reading.
+// that nobody else can write, inside a temporary folder where others cannot
+// rename it away (their own, or a shared one with the sticky bit). Anything
+// else, and the reading is taken without a cache (NO_MACHINE_CACHE).
+// Limit, stated: a TMPDIR pointed inside the plugin's data or Burn's home puts
+// the cache folder there; nothing in a normal setup does that.
 function machineCacheDirectory(base = os.tmpdir()) {
   try {
     const user = typeof process.getuid === 'function' ? process.getuid() : null;
+    if (user !== null) {
+      const parent = fs.statSync(base);
+      // Whoever can rename entries in the parent can swap our folder out between the check and the use: its
+      // owner always can, and anyone who can write it can unless it has the sticky bit. So the parent is
+      // this user's own folder, or a system folder (owned by root) that others cannot write or that is sticky.
+      const own = parent.uid === user;
+      const system = parent.uid === 0 && ((parent.mode & 0o022) === 0 || (parent.mode & 0o1000) !== 0);
+      if (!own && !system) return null;
+    }
     const dir = path.join(base, `agentguard-machine-${user ?? 'user'}`);
     try { fs.mkdirSync(dir, {mode: 0o700}); } catch (error) { if (error.code !== 'EEXIST') return null; }
     const stat = fs.lstatSync(dir);
@@ -183,12 +196,18 @@ function machineCacheDirectory(base = os.tmpdir()) {
   } catch { return null; }
 }
 
+// A place nothing can be created in (a path under the null device). Handed to
+// the reader when there is no safe cache folder, for example on a full disk:
+// the reader's cache write fails quietly and it still returns a fresh reading,
+// so the low-disk part is not lost at the moment it matters most.
+const NO_MACHINE_CACHE = path.join(os.devNull, 'agentguard-machine-no-cache');
+
 // This machine's memory, heavy swap and low disk from the installed Burn, or
 // null where it has no reader, the reader fails, or its answer does not fit.
 async function machineStatus(burn, directory = machineCacheDirectory()) {
   try {
-    if (!burn || typeof burn.readStatusMachine !== 'function' || !directory) return null;
-    return machineShape(await burn.readStatusMachine(directory));
+    if (!burn || typeof burn.readStatusMachine !== 'function') return null;
+    return machineShape(await burn.readStatusMachine(typeof directory === 'string' && directory ? directory : NO_MACHINE_CACHE));
   } catch { return null; }
 }
 
@@ -208,6 +227,12 @@ async function status(args, env = process.env) {
     const machine = await machineStatus(require('./dependencies.cjs').loadDependency('@agentguard-run/burn'));
     if (machine) out.machine = machine;
   } catch { /* the band is drawn without the machine parts */ }
+  // Processes under agent sessions that keep growing or hold a lot of memory, as the worker's watch last wrote them.
+  // Absent when the watch is off, has nothing listed to say, or its file is older than 90 seconds.
+  try {
+    const growth = require('./growth-watch.cjs').readGrowth(args.data ? path.resolve(args.data) : dataDirectory(env));
+    if (growth) out.growth = growth;
+  } catch { /* the pane is drawn without the memory list */ }
   try { out.ledger = await ledgerStatus(sessionId, args.data ? path.resolve(args.data) : dataDirectory(env), args.verify === true); }
   catch (error) { out.ledger = null; out.ledgerError = 'ledger_unavailable'; if (env.AGENTGUARD_MOD_STATUS_DEBUG === '1') out.debug = String(error?.message ?? error).slice(0, 300); }
   if (!out.burn && !out.ledger) return {v: 1, ok: false, sessionId, error: 'status_unavailable'};
@@ -229,7 +254,7 @@ function parse(argv) {
   return args;
 }
 
-module.exports = {status, dataDirectory, burnStatus, ledgerStatus, workerStatus, machineShape, machineStatus, machineCacheDirectory, parse};
+module.exports = {status, dataDirectory, burnStatus, ledgerStatus, workerStatus, machineShape, machineStatus, machineCacheDirectory, NO_MACHINE_CACHE, parse};
 if (require.main === module) {
   status(parse(process.argv.slice(2)))
     .then(value => process.stdout.write(JSON.stringify(value) + '\n'))

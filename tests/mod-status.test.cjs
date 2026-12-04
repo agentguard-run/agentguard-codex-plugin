@@ -181,9 +181,22 @@ test('the machine reading comes from Burn when it has a reader, and is absent, n
   assert.equal(await machineStatus({}, dir), null);
   assert.equal(await machineStatus(null, dir), null);
   assert.equal(await machineStatus(reader(() => { throw new Error('boom'); }), dir), null);
+  // No usable cache folder (a full disk, a refused temporary folder): the reader is still asked, at a place nothing
+  // can be created in, so the low-disk part is not lost when it matters most.
+  const {NO_MACHINE_CACHE} = require('../runtime/mod-status.cjs');
   seen.length = 0;
-  assert.equal(await machineStatus(reader({memory: {availablePercent: 22, level: 'ok'}}), null), null);
-  assert.deepEqual(seen, []);
+  assert.deepEqual(await machineStatus(reader({disk: {freeBytes: 2e8, level: 'crit'}}), null), {disk: {freeBytes: 2e8, level: 'crit'}});
+  assert.deepEqual(seen, [NO_MACHINE_CACHE]);
+  assert.ok(NO_MACHINE_CACHE.startsWith(os.devNull));
+  assert.throws(() => fs.mkdirSync(NO_MACHINE_CACHE, {recursive: true}));
+  assert.equal(fs.existsSync(NO_MACHINE_CACHE), false);
+  // With the installed Burn, an uncached read still answers and creates nothing there.
+  const installed = require('../runtime/dependencies.cjs').loadDependency('@agentguard-run/burn');
+  if (typeof installed.readStatusMachine === 'function' && (process.platform === 'darwin' || process.platform === 'linux')) {
+    const uncached = await machineStatus(installed, null);
+    assert.ok(uncached && uncached.memory, 'an uncached read carries a memory part');
+    assert.equal(fs.existsSync(NO_MACHINE_CACHE), false);
+  }
   // A reader that answers anything but the expected shape adds nothing; a mixed answer keeps only its sound parts.
   const cycle = {}; cycle.self = cycle;
   for (const hostile of ['hostile', 7, null, undefined, [], {}, cycle, Object.assign([], {disk: {freeBytes: 4e9, level: 'crit'}}), {disk: Object.assign([], {freeBytes: 4e9, level: 'crit'})},
@@ -224,6 +237,30 @@ test('the cache folder for the reading is this user\'s own private folder under 
   fs.unlinkSync(dir); fs.writeFileSync(dir, 'x');
   assert.equal(machineCacheDirectory(base), null);
   assert.equal(machineCacheDirectory(path.join(base, 'missing')), null);
+  // The parent folder: this user's own (whatever its group bits, as a build tool's TMPDIR may be 0755 or 0775), or
+  // a system folder that others cannot write or that is sticky. The rule is checked on stand-in stat results, since
+  // a test cannot create a folder owned by root or by another user.
+  const own = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-machine-own-'));
+  t.after(() => { try { fs.chmodSync(own, 0o700); } catch {} fs.rmSync(own, {recursive: true, force: true}); });
+  for (const mode of [0o700, 0o755, 0o775]) {
+    fs.chmodSync(own, mode);
+    assert.equal(machineCacheDirectory(own), path.join(own, `agentguard-machine-${process.getuid()}`), mode.toString(8));
+  }
+  const real = fs.statSync, me = process.getuid(), parent = path.join(os.tmpdir(), 'ag-machine-stand-in-parent');
+  const cases = [[0, 0o1777, true], [0, 0o755, true], [0, 0o777, false], [0, 0o775, false], [me + 1, 0o1777, false], [me + 1, 0o755, false], [me + 1, 0o700, false]];
+  for (const [uid, mode, usable] of cases) {
+    const made = [];
+    t.mock.method(fs, 'statSync', target => target === parent ? {uid, mode: 0o40000 | mode} : real(target));
+    t.mock.method(fs, 'mkdirSync', target => { made.push(target); });
+    t.mock.method(fs, 'lstatSync', () => ({isDirectory: () => true, isSymbolicLink: () => false, uid: me, mode: 0o40700}));
+    const answer = machineCacheDirectory(parent);
+    t.mock.restoreAll();
+    // Run as root (a build container), a root-owned parent is this user's own folder and is used.
+    const expected = usable || uid === me;
+    assert.equal(answer, expected ? path.join(parent, `agentguard-machine-${me}`) : null, `${uid === 0 ? 'root' : 'another user'} ${mode.toString(8)}`);
+    // A refused parent is refused before anything is created in it.
+    assert.equal(made.length, expected ? 1 : 0);
+  }
 });
 
 test('with the installed Burn, a status read carries a sound machine reading and still writes nothing into the plugin data or the Burn home', async t => {

@@ -740,3 +740,174 @@ test('the switch never runs by itself: not at start, when the pane opens, on a r
   expect(switchRuns(seen).length).toBe(0)
   await pane.unmount()
 })
+
+// 0.7.10. Memory held under agent sessions, as the worker's watch wrote it: a process that keeps growing is named on
+// the band and in the pane, a large steady one in the pane only. A Stop line takes two presses and runs one program
+// of the plugin's with the number and the name shown. Nothing here stops anything by itself.
+const GB = 1073741824
+const GROWING = { pid: 4321, name: 'node firebase.js', sizeBytes: 4.4 * GB, grewBytes: 2.8 * GB, grewOverMs: 120000, status: 'growing', origin: 'grew' }
+const STEADY = { pid: 777, name: 'node tsserver.js', sizeBytes: 5.6 * GB, grewBytes: 0, grewOverMs: 0, status: 'holding', origin: 'large' }
+const withMemory = (findings: any[]) => ({ ...sized(100), growth: { at: 1, findings } })
+const stopRuns = (seen: any[]) => seen.filter((e: any) => String(e.argv[1]).endsWith('/runtime/growth-stop.cjs'))
+
+test('with nothing listed the pane has no memory section and no Stop line, and the band is unchanged', async ($, on) => {
+  withRuns(on, () => sized(100))
+  await start($)
+  await $.command.run({ command: 'agentguard', args: '' })
+  const pane = await $.ui.mount(PANE)
+  expect(await pane.find({ type: 'Text', text: /^Memory held under/ })).toBeUndefined()
+  expect(await actionLabels(pane)).toEqual(['Refresh', 'Verify signatures', 'Close'])
+  await pane.unmount()
+  const band = await $.ui.mount(BAND)
+  expect(await band.find({ type: 'Text', text: /growing/ })).toBeUndefined()
+  await band.unmount()
+})
+
+test('a growing process is red on the band and in the pane; a large steady one is in the pane only, in plain words', async ($, on) => {
+  withRuns(on, () => withMemory([STEADY, GROWING]))
+  await start($)
+  const band = await $.ui.mount(BAND)
+  const part = await band.find({ type: 'Text', text: /node firebase\.js growing, 4\.4 GB/ })
+  expect(part?.props.color).toBe('red')
+  expect(await band.find({ type: 'Text', text: /tsserver/ })).toBeUndefined()
+  await band.unmount()
+  await $.command.run({ command: 'agentguard', args: '' })
+  const pane = await $.ui.mount(PANE)
+  expect(await pane.find({ type: 'Text', text: 'Memory held under your agent sessions' })).toBeDefined()
+  const growing = await pane.find({ type: 'Text', text: /^node firebase\.js/ })
+  expect(String(growing?.children?.[0])).toBe('node firebase.js (process 4321), 4.4 GB, is growing: up 2.8 GB in 2 minutes.')
+  expect(growing?.props.color).toBe('red')
+  const steady = await pane.find({ type: 'Text', text: /^node tsserver\.js/ })
+  expect(String(steady?.children?.[0])).toBe('node tsserver.js (process 777), 5.6 GB, is large and steady. Listed because this computer is short of memory.')
+  expect(steady?.props.color).toBe('yellow')
+  expect(await pane.find({ type: 'Text', text: /^Nothing is stopped unless you choose a Stop line below and press it twice\./ })).toBeDefined()
+  expect(await actionLabels(pane)).toEqual(['Refresh', 'Verify signatures', 'Stop node tsserver.js (process 777, 5.6 GB)', 'Stop node firebase.js (process 4321, 4.4 GB)', 'Close'])
+  // A Stop line has no hotkey: it cannot be hit by a stray letter.
+  const stops = (await pane.findAll({ type: 'Button' })).filter((b: any) => String(b.props.label).startsWith('Stop '))
+  expect(stops.every((b: any) => b.props.hotkey === undefined)).toBe(true)
+  await pane.unmount()
+})
+
+test('the first press of a Stop line only arms it; the second runs the plugin\'s one program once with the number and the name shown', async ($, on) => {
+  let sent = false
+  const seen = withRuns(on, (argv) => {
+    if (String(argv[1]).endsWith('/runtime/growth-stop.cjs')) { sent = true; return { ok: true, outcome: 'sent', reason: 'Asked it to stop.', name: 'node firebase.js', pid: 4321 } }
+    return withMemory(sent ? [{ ...GROWING, status: 'stop_sent' }] : [GROWING])
+  })
+  await start($)
+  await $.command.run({ command: 'agentguard', args: '' })
+  const pane = await $.ui.mount(PANE)
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  expect(stopRuns(seen).length).toBe(0)
+  expect(await actionLabels(pane)).toEqual(['Refresh', 'Verify signatures', 'Press again to stop node firebase.js (process 4321)', 'Close'])
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  const runs = stopRuns(seen)
+  expect(runs.length).toBe(1)
+  expect(runs[0].argv[0]).toBe('node')
+  expect(runs[0].argv.slice(2)).toEqual(['4321', 'node firebase.js'])
+  expect(runs[0].init?.timeoutMs).toBe(10000)
+  expect((await pane.find({ type: 'Text', text: 'Asked node firebase.js to stop.' }))?.props.color).toBe('green')
+  const line = await pane.find({ type: 'Text', text: /^node firebase\.js/ })
+  expect(String(line?.children?.[0])).toBe('node firebase.js (process 4321), 4.4 GB, was asked to stop and is still running. Nothing stronger is sent; close it yourself if it stays.')
+  // Once asked, there is no Stop line for it.
+  expect(await actionLabels(pane)).toEqual(['Refresh', 'Verify signatures', 'Close'])
+  await pane.unmount()
+})
+
+test('a refresh disarms a Stop line, and a refusal is said with its reason', async ($, on) => {
+  const seen = withRuns(on, (argv) => String(argv[1]).endsWith('/runtime/growth-stop.cjs')
+    ? { ok: false, outcome: 'refused', reason: 'That process changed since the list was shown. Look at the list again. Nothing was sent.' } : withMemory([GROWING]))
+  await start($)
+  await $.command.run({ command: 'agentguard', args: '' })
+  const pane = await $.ui.mount(PANE)
+  await pane.press({ key: 'stop:4321' })
+  await pane.press({ key: 'refresh' })
+  await settle()
+  expect(await actionLabels(pane)).toEqual(['Refresh', 'Verify signatures', 'Stop node firebase.js (process 4321, 4.4 GB)', 'Close'])
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  expect(stopRuns(seen).length).toBe(0)
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  expect(stopRuns(seen).length).toBe(1)
+  expect((await pane.find({ type: 'Text', text: 'Not stopped: That process changed since the list was shown. Look at the list again. Nothing was sent.' }))?.props.color).toBe('yellow')
+  await pane.unmount()
+})
+
+test('the stop never runs by itself: not at start, when the pane opens, on a refresh, a verify or a single press', async ($, on) => {
+  const seen = withRuns(on, () => withMemory([GROWING, STEADY]))
+  await start($)
+  await $.command.run({ command: 'agentguard', args: '' })
+  const pane = await $.ui.mount(PANE)
+  await pane.press({ key: 'refresh' })
+  await pane.press({ key: 'verify' })
+  await pane.press({ key: 'stop:777' })
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  expect(seen.length).toBeGreaterThan(2)
+  expect(stopRuns(seen).length).toBe(0)
+  await pane.unmount()
+})
+
+test('an armed Stop line is disarmed by any refresh that shows the process under another name or not at all, so one press never stops a new listing', async ($, on) => {
+  let listing: any[] = [GROWING]
+  const seen = withRuns(on, (argv) => String(argv[1]).endsWith('/runtime/growth-stop.cjs') ? { ok: true, outcome: 'sent', reason: 'Asked it to stop.', name: 'x', pid: 4321 } : withMemory(listing))
+  await start($)
+  await $.command.run({ command: 'agentguard', args: '' })
+  const pane = await $.ui.mount(PANE)
+  // Armed, then the same process number is listed under another name (it renamed itself, or became another program).
+  await pane.press({ key: 'stop:4321' })
+  listing = [{ ...GROWING, name: 'node worker.js' }]
+  await pane.press({ key: 'verify' })
+  await settle()
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  expect(stopRuns(seen).length).toBe(0)
+  expect(await actionLabels(pane)).toEqual(['Refresh', 'Verify signatures', 'Press again to stop node worker.js (process 4321)', 'Close'])
+  // Armed, then it leaves the list and comes back: the old press does not count.
+  listing = []
+  await pane.press({ key: 'verify' })
+  await settle()
+  listing = [{ ...GROWING, name: 'node worker.js' }]
+  await pane.press({ key: 'verify' })
+  await settle()
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  expect(stopRuns(seen).length).toBe(0)
+  // Two presses on the listing as it now reads do send, with that name.
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  expect(stopRuns(seen).map((e: any) => e.argv.slice(2))).toEqual([['4321', 'node worker.js']])
+  await pane.unmount()
+})
+
+test('growth measured over four minutes is said as four minutes', async ($, on) => {
+  withRuns(on, () => withMemory([{ ...GROWING, sizeBytes: 14 * GB, grewBytes: 4 * GB, grewOverMs: 240000 }]))
+  await start($)
+  await $.command.run({ command: 'agentguard', args: '' })
+  const pane = await $.ui.mount(PANE)
+  const line = await pane.find({ type: 'Text', text: /^node firebase\.js/ })
+  expect(String(line?.children?.[0])).toBe('node firebase.js (process 4321), 14 GB, is growing: up 4.0 GB in 4 minutes.')
+  await pane.unmount()
+})
+
+test('the same listing redrawn with a new size stays armed, and a listing with no measured span says a few minutes', async ($, on) => {
+  let listing: any[] = [GROWING]
+  const seen = withRuns(on, (argv) => String(argv[1]).endsWith('/runtime/growth-stop.cjs') ? { ok: true, outcome: 'sent', reason: 'Asked it to stop.', name: 'node firebase.js', pid: 4321 } : withMemory(listing))
+  await start($)
+  await $.command.run({ command: 'agentguard', args: '' })
+  const pane = await $.ui.mount(PANE)
+  await pane.press({ key: 'stop:4321' })
+  listing = [{ ...GROWING, sizeBytes: 5.1 * GB, grewOverMs: 0 }]
+  await pane.press({ key: 'verify' })
+  await settle()
+  expect(await actionLabels(pane)).toEqual(['Refresh', 'Verify signatures', 'Press again to stop node firebase.js (process 4321)', 'Close'])
+  const line = await pane.find({ type: 'Text', text: /^node firebase\.js/ })
+  expect(String(line?.children?.[0])).toBe('node firebase.js (process 4321), 5.1 GB, is growing: up 2.8 GB in a few minutes.')
+  await pane.press({ key: 'stop:4321' })
+  await settle()
+  expect(stopRuns(seen).length).toBe(1)
+  await pane.unmount()
+})
