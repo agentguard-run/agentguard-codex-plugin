@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.7.9 (2026-12-04)
+
+- The status band shows this machine: `N% memory free` always (macOS and Linux), `swap N GB` when swap is heavy, and `disk N GB free` first when free disk is low. Memory turns yellow at 15% available and red at 10%. The reading comes from Burn 0.7.3 (`readStatusMachine`); the plugin rebuilds it from checked values before the band draws it, and shows nothing extra where the installed Burn is older.
+- Display only: nothing here denies a launch, signals a process or deletes a file. Free on every plan.
+- Runs Burn `^0.7.3`.
+
 ## 0.7.8 (2026-11-26)
 
 - The check that keeps an agent from lifting a Burn STOP reads a command that names the Burn package with a version, a tag or a range the same as the bare name. It reads it that way however the name and the verb are quoted, whichever launcher and flags come first, and whether the command is a line, a list of words or a string carried inside another command.

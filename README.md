@@ -279,7 +279,7 @@ root after adding the plugin and run `npm ci` to provision the locked registry
 dependencies.
 
 The plugin depends on published `@agentguard-run/spend ^0.22.0` and
-`@agentguard-run/burn ^0.7.2`. It uses no sibling links. Burn's lockfile
+`@agentguard-run/burn ^0.7.3`. It uses no sibling links. Burn's lockfile
 entries include an optional native canvas package for each platform; npm
 installs only the one this machine runs, and the dependency check accepts the
 others as absent while still checking any that are present. Codex's Git

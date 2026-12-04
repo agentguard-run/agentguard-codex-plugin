@@ -249,3 +249,21 @@ test('past the session token limit the pane and the band both say so instead of 
   over.burn.mode='shadow';await h.fire('session.measure');await h.fire('turn.complete',{});
   assert.match(await h.pane(),/Tokens: 24B\. This session passed its 5B token limit\. Watching only, so nothing waits\./);
 });
+
+test('the band draws this machine\'s low disk, memory and heavy swap when the status answer carries them, and nothing when it does not', async t=>{
+  const answer=machine=>({ok:true,burn:{mode:'enforce',burst:{count:2,limit:40},sustained:{count:0,limit:40},tokens:{used:100,limit:1e9}},...(machine?{machine}:{})});
+  const run=async machine=>{
+    const h=await liveHarness(t);
+    h.$.process.run=async()=>({stdout:JSON.stringify(answer(machine))});
+    await h.fire('session.start',{surface:'terminal',isInteractive:true});
+    return h.line();
+  };
+  const full=await run({disk:{freeBytes:4e9,level:'crit'},memory:{availablePercent:22,level:'ok'},swap:{usedBytes:31.7e9}});
+  assert.match(full,/disk 4\.0 GB free · 22% memory free · swap 32 GB/);
+  const plain=await run(null);
+  assert.doesNotMatch(plain,/memory|disk|swap/);
+  // A machine object from a newer or broken reader never breaks the band.
+  for(const odd of [{},{memory:null},{memory:{availablePercent:'x',level:'crit'}},{memory:{availablePercent:50,level:'bogus'}},{memory:{availablePercent:50}},{disk:{freeBytes:-1,level:'crit'}},'text',7])
+    assert.equal(await run(odd),plain,JSON.stringify(odd));
+  assert.match(await run({memory:{availablePercent:null,level:'unknown'}}),/memory \?/);
+});

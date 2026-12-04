@@ -136,6 +136,62 @@ function workerStatus(dataDir) {
   } catch { return null; }
 }
 
+// Only the three parts the band draws. Every value is read ONCE into a local,
+// checked, and copied into a fresh object, so what was checked is what is
+// sent: a share from 0 to 100 with a known level, or an unread share marked
+// unknown; a low disk; swap in use. A reader that answers anything else, or
+// throws while being read, adds nothing to the status answer.
+function machineShape(value) {
+  try {
+    const part = v => v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+    const amount = n => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+    const machine = part(value);
+    if (!machine) return null;
+    const memory = part(machine.memory), disk = part(machine.disk), swap = part(machine.swap), out = {};
+    if (memory) {
+      const share = memory.availablePercent, level = memory.level;
+      if (share === null && level === 'unknown') out.memory = {availablePercent: null, level: 'unknown'};
+      else if (amount(share) && share <= 100 && (level === 'ok' || level === 'warn' || level === 'crit')) out.memory = {availablePercent: share, level};
+    }
+    if (disk) {
+      const free = disk.freeBytes, level = disk.level;
+      if (amount(free) && (level === 'warn' || level === 'crit')) out.disk = {freeBytes: free, level};
+    }
+    if (swap) {
+      const used = swap.usedBytes;
+      if (amount(used) && used > 0) out.swap = {usedBytes: used};
+    }
+    return Object.keys(out).length ? out : null;
+  } catch { return null; }
+}
+
+// Where Burn keeps its five-second memory reading for this status program.
+// Reading status must change nothing in the plugin's data or in Burn's home,
+// and must create neither on a fresh machine, so the reading's small cache
+// lives in a folder of its own under the system's temporary folder: made
+// private to this user, and used only if it is a real folder this user owns
+// that nobody else can write. Anything else, and there is no machine reading.
+function machineCacheDirectory(base = os.tmpdir()) {
+  try {
+    const user = typeof process.getuid === 'function' ? process.getuid() : null;
+    const dir = path.join(base, `agentguard-machine-${user ?? 'user'}`);
+    try { fs.mkdirSync(dir, {mode: 0o700}); } catch (error) { if (error.code !== 'EEXIST') return null; }
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+    if (user !== null && (stat.uid !== user || (stat.mode & 0o022) !== 0)) return null;
+    return dir;
+  } catch { return null; }
+}
+
+// This machine's memory, heavy swap and low disk from the installed Burn, or
+// null where it has no reader, the reader fails, or its answer does not fit.
+async function machineStatus(burn, directory = machineCacheDirectory()) {
+  try {
+    if (!burn || typeof burn.readStatusMachine !== 'function' || !directory) return null;
+    return machineShape(await burn.readStatusMachine(directory));
+  } catch { return null; }
+}
+
 async function status(args, env = process.env) {
   const sessionId = args.session;
   if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_.:@/-]{1,256}$/.test(sessionId)) return {v: 1, ok: false, error: 'session_required'};
@@ -145,6 +201,13 @@ async function status(args, env = process.env) {
     const burn = require('./dependencies.cjs').loadDependency('@agentguard-run/burn');
     out.fields = await burn.readStatusMetrics(path.resolve(env.AGENTGUARD_HOME || path.join(os.homedir(), '.agentguard')), sessionId, args.fields, args.data ? path.resolve(args.data) : dataDirectory(env));
   } catch { out.fields = {}; }
+  // This machine's memory, heavy swap and low disk, read by Burn (0.7.3 on; an
+  // older Burn has no reader and the band simply has no machine parts). Read
+  // only: nothing here decides, signals or deletes.
+  try {
+    const machine = await machineStatus(require('./dependencies.cjs').loadDependency('@agentguard-run/burn'));
+    if (machine) out.machine = machine;
+  } catch { /* the band is drawn without the machine parts */ }
   try { out.ledger = await ledgerStatus(sessionId, args.data ? path.resolve(args.data) : dataDirectory(env), args.verify === true); }
   catch (error) { out.ledger = null; out.ledgerError = 'ledger_unavailable'; if (env.AGENTGUARD_MOD_STATUS_DEBUG === '1') out.debug = String(error?.message ?? error).slice(0, 300); }
   if (!out.burn && !out.ledger) return {v: 1, ok: false, sessionId, error: 'status_unavailable'};
@@ -166,7 +229,7 @@ function parse(argv) {
   return args;
 }
 
-module.exports = {status, dataDirectory, burnStatus, ledgerStatus, workerStatus, parse};
+module.exports = {status, dataDirectory, burnStatus, ledgerStatus, workerStatus, machineShape, machineStatus, machineCacheDirectory, parse};
 if (require.main === module) {
   status(parse(process.argv.slice(2)))
     .then(value => process.stdout.write(JSON.stringify(value) + '\n'))

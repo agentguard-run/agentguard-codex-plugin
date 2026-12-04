@@ -300,7 +300,7 @@ function bandParts(width) {
 
 function formattedStatus(width = 200) {
   return formatStatusFields({burn: status && status.burn, share: subShare(), windows: usageSamples, context: contextFigure(),
-    fields: statusFields, ...((status && status.fields) || {}), width, failed})
+    fields: statusFields, ...((status && status.fields) || {}), machine: status && status.machine, width, failed})
 }
 
 // What each decision reads as, as a pill

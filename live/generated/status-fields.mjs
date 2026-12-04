@@ -23,6 +23,12 @@ export function statusCount(n) {
 function money(value, range) {
     return Math.abs(value.max - value.min) < .000001 ? `$${value.min.toFixed(2)}` : `$${value.min.toFixed(2)} ${range} $${value.max.toFixed(2)}`;
 }
+function gigabytes(bytes, short = false) {
+    // Under 10 GB one decimal place, from 10 GB whole numbers. The switch is made on
+    // the rounded tenths so 9.96 reads "10" (not "10.0"), and each side rounds once.
+    const tenths = Math.round(bytes / 1e8), text = tenths >= 100 ? String(Math.round(bytes / 1e9)) : (tenths / 10).toFixed(1);
+    return short ? `${text}G` : `${text} GB`;
+}
 function duration(minutes) {
     const n = Math.max(0, Math.round(minutes / 10) * 10);
     return '~' + (n >= 60 ? `${Math.floor(n / 60)}h` : '') + (n % 60 || n < 60 ? `${n % 60}m` : '');
@@ -61,6 +67,31 @@ export function formatStatusFields(input) {
     const ctx = input.context && Number.isFinite(input.context.tokens) && input.context.tokens >= 0 &&
         Number.isFinite(input.context.threshold) && input.context.threshold > 0 ? input.context : null;
     const left = ctx ? Math.max(0, Math.round(100 - (100 * ctx.tokens) / ctx.threshold)) : null;
+    const whole = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+    // The machine parts come from outside this file. Each value is read once and
+    // copied into a fresh object in one of the few shapes drawn below: a share
+    // from 0 to 100 with a known level, or an unread share marked unknown; a low
+    // disk; swap in use. Anything else is malformed and draws nothing, never a quiet "fine".
+    const object = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+    let memory = null;
+    let disk = null, swap = null;
+    try {
+        const machine = object(input.machine), m = object(machine?.memory), d = object(machine?.disk), s = object(machine?.swap);
+        const share = m?.availablePercent, shareLevel = m?.level, free = d?.freeBytes, freeLevel = d?.level, used = s?.usedBytes;
+        if (m && share === null && shareLevel === 'unknown')
+            memory = { availablePercent: null, level: 'unknown' };
+        else if (m && whole(share) && share <= 100 && (shareLevel === 'ok' || shareLevel === 'warn' || shareLevel === 'crit'))
+            memory = { availablePercent: Math.round(share), level: shareLevel };
+        if (d && whole(free) && (freeLevel === 'warn' || freeLevel === 'crit'))
+            disk = { freeBytes: free, level: freeLevel };
+        if (s && whole(used) && used > 0)
+            swap = { usedBytes: used };
+    }
+    catch {
+        memory = null;
+        disk = null;
+        swap = null;
+    }
     const optional = new Map();
     if (pace !== null)
         optional.set('pace', { text: `${words.limit} ${duration(pace)}`, color: pace < 30 ? 'yellow' : null });
@@ -99,6 +130,18 @@ export function formatStatusFields(input) {
             const color = left <= 10 ? 'red' : left <= 30 ? 'yellow' : null;
             add(short > 1 ? `ac ${left}%` : `${left}% ${short ? words.compactShort : words.compact}`, color ? { color } : {});
         }
+        // The machine's own state sits with the session's limits and is never one of
+        // the optional fields dropped for width: a red disk is the part to keep.
+        // Low disk comes first of the three: on a clipped line it is the one to keep.
+        if (disk)
+            add(short ? `${words.disk} ${gigabytes(disk.freeBytes, true)}` : `${words.disk} ${gigabytes(disk.freeBytes)} ${words.diskFree}`, { color: disk.level === 'crit' ? 'red' : 'yellow' });
+        if (memory) {
+            const color = memory.level === 'crit' ? 'red' : memory.level === 'warn' ? 'yellow' : null;
+            add(memory.availablePercent === null ? (short ? `${words.memoryShort} ?` : words.memoryUnknown)
+                : short ? `${short > 1 ? 'm' : words.memoryShort} ${memory.availablePercent}%` : `${memory.availablePercent}% ${words.memory}`, color ? { color } : {});
+        }
+        if (swap)
+            add(`${words.swap} ${gigabytes(swap.usedBytes, short > 0)}`, { color: 'yellow' });
         if (typeof input.share === 'number' && Number.isFinite(input.share))
             add(`${Math.round(input.share)}% ${short ? words.sub : words.share}`);
         if (plan)
@@ -132,6 +175,9 @@ export function formatStatusFields(input) {
         ...(ctx && left !== null ? [words.contextLine.replace('{used}', Math.round(ctx.tokens).toLocaleString('en-US'))
                 .replace('{threshold}', Math.round(ctx.threshold).toLocaleString('en-US')).replace('{left}', String(left))] : []),
         ...plans.map(window => `${words.plan} ${Math.round(window.usedPercent)}% (${planName(window)}). ${words.reset} ${Number.isFinite(window.resetsAt) ? new Date(window.resetsAt).toISOString() : words.none}.${age(window) ? ` ${words.lastRead} ${age(window)}.` : ''}`),
+        ...(memory ? [memory.availablePercent === null ? words.memoryLineUnknown : words.memoryLine.replace('{percent}', String(memory.availablePercent))] : []),
+        ...(swap ? [words.swapLine.replace('{used}', gigabytes(swap.usedBytes))] : []),
+        ...(disk ? [words.diskLine.replace('{free}', gigabytes(disk.freeBytes))] : []),
         pace !== null ? `${words.limit} ${duration(pace)}.` : words.paceEmpty,
         input.cost ? `${words.costLead} ≈ ${money(input.cost, words.range)} ${words.costFull}.` : words.costEmpty,
         input.cache && input.cache.tokens > 0 ? `${words.cacheLead} ${input.cache.tokens.toLocaleString('en-US')} ${words.tokens}${input.cache.usd ? ` (≈ ${money(input.cache.usd, words.range)} ${words.costFull})` : ''}.` : words.cacheEmpty,

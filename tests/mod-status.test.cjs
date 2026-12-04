@@ -167,3 +167,78 @@ test('a missing or malformed session id is refused, and a fresh machine creates 
   assert.equal(out.burn.seen, false);
   assert.equal(fs.existsSync(path.join(base, '.agentguard')), false, 'no Burn home was created');
 });
+
+test('the machine reading comes from Burn when it has a reader, and is absent, not invented, when it does not', async t => {
+  const {machineStatus} = require('../runtime/mod-status.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-machine-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const seen = [];
+  const reader = answer => ({readStatusMachine: async home => { seen.push(home); return typeof answer === 'function' ? answer() : answer; }});
+  assert.deepEqual(await machineStatus(reader({memory: {availablePercent: 22, level: 'ok'}, disk: {freeBytes: 4e9, level: 'crit'}}), dir),
+    {memory: {availablePercent: 22, level: 'ok'}, disk: {freeBytes: 4e9, level: 'crit'}});
+  assert.deepEqual(seen, [dir]);
+  // No reader (an older Burn), a reader that throws, no usable cache folder: nothing, and the reader is not called without a folder.
+  assert.equal(await machineStatus({}, dir), null);
+  assert.equal(await machineStatus(null, dir), null);
+  assert.equal(await machineStatus(reader(() => { throw new Error('boom'); }), dir), null);
+  seen.length = 0;
+  assert.equal(await machineStatus(reader({memory: {availablePercent: 22, level: 'ok'}}), null), null);
+  assert.deepEqual(seen, []);
+  // A reader that answers anything but the expected shape adds nothing; a mixed answer keeps only its sound parts.
+  const cycle = {}; cycle.self = cycle;
+  for (const hostile of ['hostile', 7, null, undefined, [], {}, cycle, Object.assign([], {disk: {freeBytes: 4e9, level: 'crit'}}), {disk: Object.assign([], {freeBytes: 4e9, level: 'crit'})},
+    {memory: 'x'}, {memory: {availablePercent: 50, level: 'bogus'}}, {memory: {availablePercent: 50}}, {memory: {availablePercent: 5, level: 'unknown'}}, {memory: {availablePercent: null, level: 'crit'}},
+    {memory: {availablePercent: 140, level: 'ok'}}, {disk: {freeBytes: 60e9, level: 'ok'}}, {disk: {freeBytes: -1, level: 'crit'}}, {swap: {usedBytes: NaN}}, {swap: {usedBytes: 0}}])
+    assert.equal(await machineStatus(reader(hostile), dir), null);
+  const mixed = await machineStatus(reader({memory: {availablePercent: 9, level: 'crit', extra: 1n}, disk: {freeBytes: 'big', level: 'crit'}, swap: {usedBytes: 2e9}, other: () => 1}), dir);
+  assert.deepEqual(mixed, {memory: {availablePercent: 9, level: 'crit'}, swap: {usedBytes: 2e9}});
+  JSON.stringify(mixed);
+  assert.deepEqual(await machineStatus(reader({memory: {availablePercent: null, level: 'unknown'}}), dir), {memory: {availablePercent: null, level: 'unknown'}});
+  // Each value is read once: a reader whose values change between reads cannot get an unchecked one through.
+  let reads = 0;
+  assert.deepEqual(await machineStatus(reader({swap: {get usedBytes() { return ++reads === 1 ? 2e9 : 1n; }}}), dir), {swap: {usedBytes: 2e9}});
+  assert.equal(reads, 1);
+  assert.equal(await machineStatus(reader({get memory() { throw new Error('boom'); }, disk: {freeBytes: 4e9, level: 'crit'}}), dir), null);
+});
+
+test('the cache folder for the reading is this user\'s own private folder under the temporary folder, or there is no reading', {skip: process.platform === 'win32'}, async t => {
+  const {machineCacheDirectory} = require('../runtime/mod-status.cjs');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-machine-base-'));
+  const mine = path.join(base, `agentguard-machine-${process.getuid()}`);
+  t.after(() => { try { fs.chmodSync(mine, 0o700); } catch {} fs.rmSync(base, {recursive: true, force: true}); });
+  const dir = machineCacheDirectory(base);
+  assert.equal(dir, mine);
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(machineCacheDirectory(base), dir);
+  // Writable by others: refused.
+  fs.chmodSync(dir, 0o777);
+  assert.equal(machineCacheDirectory(base), null);
+  fs.chmodSync(dir, 0o700);
+  // A link or a file where the folder should be: refused, and the target is untouched.
+  fs.rmSync(dir, {recursive: true});
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-machine-else-'));
+  t.after(() => fs.rmSync(elsewhere, {recursive: true, force: true}));
+  fs.symlinkSync(elsewhere, dir);
+  assert.equal(machineCacheDirectory(base), null);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+  fs.unlinkSync(dir); fs.writeFileSync(dir, 'x');
+  assert.equal(machineCacheDirectory(base), null);
+  assert.equal(machineCacheDirectory(path.join(base, 'missing')), null);
+});
+
+test('with the installed Burn, a status read carries a sound machine reading and still writes nothing into the plugin data or the Burn home', async t => {
+  const {home, data} = await fixture(t, {launches: 1});
+  const {status} = require('../runtime/mod-status.cjs');
+  const listing = dir => fs.readdirSync(dir, {recursive: true}).map(String).sort();
+  const before = [listing(home), listing(data)];
+  const answer = await status({session: SESSION});
+  assert.equal(answer.ok, true);
+  assert.deepEqual([listing(home), listing(data)], before);
+  JSON.stringify(answer);
+  const burn = require('../runtime/dependencies.cjs').loadDependency('@agentguard-run/burn');
+  if (typeof burn.readStatusMachine === 'function' && (process.platform === 'darwin' || process.platform === 'linux')) {
+    assert.ok(answer.machine && answer.machine.memory, 'a readable system carries a memory part');
+    const share = answer.machine.memory.availablePercent;
+    assert.ok(share === null || (share >= 0 && share <= 100));
+  } else assert.equal('machine' in answer, false);
+});
