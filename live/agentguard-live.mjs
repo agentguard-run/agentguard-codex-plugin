@@ -20,7 +20,7 @@ import {quickModels, nextCheaperQuickModel, switchNotice} from './quick-models.m
 // in the pane, while an older worker is deciding: `node <plugin>/runtime/
 // worker-switch.cjs request`, which leaves a note asking for this version's
 // worker to take over. And one runs only on the person's second press of a Stop
-// line in the pane's memory list: `node <plugin>/runtime/growth-stop.cjs <pid> <name>`,
+// line in the pane's memory list: `node <plugin>/runtime/growth-stop.cjs <id> <name>`,
 // which asks the worker to send that one listed process an ordinary stop request.
 // The module opens no network connection and sends nothing.
 
@@ -50,7 +50,7 @@ const SECONDS_PER_ROW = 0.0007
 const tooLargeToCheckHere = (rows) => (rows || 0) * SECONDS_PER_ROW * 1000 > MAX_CHECK_MS * 0.8
 let switching = false        // the person's switch request is being written
 let switchFailed = false     // that request could not be written
-let stopArmed = null         // { pid, name } of the listing whose Stop line was pressed once; a second press on that same listing sends
+let stopArmed = null         // { id, name } of the listing whose Stop line was pressed once; a second press on that same listing sends
 let stopSending = false      // a stop request is with the worker
 let stopAnswer = null        // { pid, name, ok, reason } from the last stop request
 // A worker reads its ledger when it starts: about 21 microseconds a row, measured on 434,000 rows.
@@ -277,9 +277,15 @@ const SWITCH_REASON = {
 
 // Processes under agent sessions that keep growing, or hold a lot while memory
 // is short, as the worker's watch last wrote them. Display only.
+// The worker rewrites its list every 15 seconds and stamps it with the time of its last complete sample. A list
+// whose sample is older than MEMORY_FRESH_MS is not shown and cannot be acted on, however long this pane has
+// held it: an idle pane does not keep an old list alive.
+const MEMORY_FRESH_MS = 90000
 function memoryList() {
-  const list = status && status.growth && status.growth.findings
-  return Array.isArray(list) ? list : []
+  const growth = status && status.growth
+  const list = growth && growth.findings
+  if (!Array.isArray(list) || typeof growth.at !== 'number' || Date.now() - growth.at > MEMORY_FRESH_MS) return []
+  return list.filter((item) => item && typeof item.id === 'string')
 }
 
 function minutes(ms) {
@@ -288,13 +294,14 @@ function minutes(ms) {
   return count + (count === 1 ? ' minute' : ' minutes')
 }
 
-// An armed Stop line stays armed only while the very listing that was pressed is still shown: same process, same name.
+// An armed Stop line stays armed only while the very listing that was pressed is still shown: the same process
+// (its id, never its number, which another process can come to hold) under the same name.
 function armed(item) {
-  return Boolean(stopArmed && item && stopArmed.pid === item.pid && stopArmed.name === item.name)
+  return Boolean(stopArmed && item && stopArmed.id === item.id && stopArmed.name === item.name)
 }
 
 function gigabytes(bytes) {
-  const value = bytes / 1073741824
+  const value = bytes / 1e9   // decimal, the same unit as the band's swap and disk
   return (value >= 10 ? String(Math.round(value)) : value.toFixed(1)) + ' GB'
 }
 
@@ -318,17 +325,22 @@ function memoryLines() {
     lines.push({ text: item.name + ' (process ' + item.pid + '), ' + gigabytes(item.sizeBytes) + ', ' + what, color: item.status === 'growing' ? 'red' : 'yellow' })
   }
   if (list.some((item) => item.status !== 'stop_sent')) lines.push({ text: 'Nothing is stopped unless you choose a Stop line below and press it twice. A stop is an ordinary quit request to that one process.', dim: true })
-  if (stopAnswer) lines.push({ text: stopAnswer.ok ? 'Asked ' + (stopAnswer.name || 'process ' + stopAnswer.pid) + ' to stop.' : 'Not stopped: ' + stopAnswer.reason, color: stopAnswer.ok ? 'green' : 'yellow' })
+  if (stopAnswer) lines.push({ text: stopAnswer.ok ? 'Asked ' + (stopAnswer.name || 'process ' + stopAnswer.pid) + ' to stop.' : stopAnswer.unknown ? stopAnswer.reason : 'Not stopped: ' + stopAnswer.reason, color: stopAnswer.ok ? 'green' : 'yellow' })
   return lines
 }
 
 // The person's second press of a Stop line: one run of the plugin's own
 // program, which asks the worker. Awaited by the handler.
-async function pressStop($, pid) {
-  const shown = memoryList().find((item) => item.pid === pid && item.status !== 'stop_sent')
-  if (stopSending || !shown) return
+async function pressStop($, id) {
+  const shown = memoryList().find((item) => item.id === id && item.status !== 'stop_sent')
+  if (stopSending || !shown) {
+    // The listing is gone or too old to act on: the earlier press no longer counts.
+    if (!stopSending) { stopArmed = null; $.ui.invalidate('ui.render') }
+    return
+  }
+  const pid = shown.pid
   if (!armed(shown)) {
-    stopArmed = { pid, name: shown.name }
+    stopArmed = { id, name: shown.name }
     stopAnswer = null
     $.ui.invalidate('ui.render')
     return
@@ -337,11 +349,11 @@ async function pressStop($, pid) {
   stopSending = true
   $.ui.invalidate('ui.render')
   try {
-    const run = await $.process.run(['node', $.plugin.root + '/runtime/growth-stop.cjs', String(pid), shown.name], { timeoutMs: 10000 })
+    const run = await $.process.run(['node', $.plugin.root + '/runtime/growth-stop.cjs', id, shown.name], { timeoutMs: 10000 })
     const answer = JSON.parse(run.stdout)
-    stopAnswer = { pid, name: typeof answer.name === 'string' ? answer.name : null, ok: answer.ok === true, reason: typeof answer.reason === 'string' ? answer.reason.slice(0, 200) : 'the worker did not answer.' }
+    stopAnswer = { pid, name: typeof answer.name === 'string' ? answer.name : null, ok: answer.ok === true, unknown: answer.outcome === 'unknown', reason: typeof answer.reason === 'string' ? answer.reason.slice(0, 200) : 'the worker did not answer.' }
   } catch {
-    stopAnswer = { pid, name: null, ok: false, reason: 'the request could not be sent.' }
+    stopAnswer = { pid, name: null, ok: false, unknown: true, reason: 'The request did not finish. The process may or may not have been asked to stop: look at the list again.' }
   }
   stopSending = false
   await refresh($, false)
@@ -580,10 +592,11 @@ async function refresh($, verify) {
       failed = false
       // Any refresh, the automatic one too: a listing that is gone or renamed is no longer the one that was pressed.
       if (stopArmed && !memoryList().some((item) => item.status !== 'stop_sent' && armed(item))) stopArmed = null
-    } else failed = true
+    } else { failed = true; stopArmed = null }
     stale = false
   } catch {
     failed = true
+    stopArmed = null   // what is on screen can no longer be confirmed
   }
   busy = false
   $.ui.invalidate('ui.render')
@@ -648,7 +661,8 @@ export function register(on, options = {}) {
       try { newSession(await $.session.id()) } catch { sessionId = null }
       $.clock.every(REFRESH_MS, async () => {
         if (!active) return
-        if (stale) return refresh($, false)
+        // While something is on the memory list it is re-read on every tick, idle or not, so it never goes stale on screen.
+        if (stale || (status && status.growth && status.growth.findings && status.growth.findings.length)) return refresh($, false)
         await readUsage($)
         $.ui.invalidate('ui.render')
       })
@@ -774,9 +788,9 @@ export function register(on, options = {}) {
             ...(canSwitch() ? [Button({ key: 'switch', label: 'Switch this machine to ' + olderWorker().plugin, hotkey: 'w', plain: true, onPress: () => askSwitch($) })] : []),
             // One Stop line per listed process. The first press arms it and says so; the second sends.
             ...memoryList().filter((item) => item.status !== 'stop_sent').map((item) => Button({
-              key: 'stop:' + item.pid, plain: true,
+              key: 'stop:' + item.id, plain: true,
               label: stopSending ? 'Asking the worker…' : armed(item) ? 'Press again to stop ' + item.name + ' (process ' + item.pid + ')' : 'Stop ' + item.name + ' (process ' + item.pid + ', ' + gigabytes(item.sizeBytes) + ')',
-              onPress: () => pressStop($, item.pid),
+              onPress: () => pressStop($, item.id),
             })),
             Button({ key: 'close', label: 'Close', hotkey: 'c', plain: true, onPress: () => { detailsOpen = false; stopArmed = null; return $.ui.close({ id: PANE }) } }),
           ],

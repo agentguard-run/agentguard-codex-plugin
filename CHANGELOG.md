@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.7.11 (2026-12-04)
+
+- Memory watch, fixes from an outside review of 0.7.10 (each reproduced before it was fixed). A Stop now names one process by an id of its own, so it cannot reach another program that later holds the same process number and name. A helper that is the parent of another agent session is never stopped, and a Claude or Codex session started with unusual node options is recognised. A stop is accepted only for what the fresh list shows (twelve entries, sampled within 90 seconds). The shown script name no longer takes a loader's value or a word after an empty argument for the script. The pane drops a list older than 90 seconds and disarms a Stop line when a read fails; an unreadable size is not republished; "growing" is said only of growth measured in the last few samples; one load seen across missed samples is not growth. The list is written off the worker's reply path. When the worker does not confirm a stop, the answer is "not known", not "nothing was sent". Sizes are decimal gigabytes, as on the band.
+- `runtime/growth-stop.cjs` now takes the listing's id and the shown name: `growth-stop.cjs <id> <name>`.
+- Runs Burn `^0.7.5`.
+
 ## 0.7.10 (2026-12-04)
 
 - Memory held under your agent sessions (see the README section of that name). While a session is open the worker watches the processes started under your Claude Code and Codex sessions. One whose memory climbs for two straight minutes is named once in a desktop notice (macOS), in red on the band and in the `/agentguard` pane; a large steady one is listed in the pane only, while the computer is short of memory. Each has a Stop line in the pane: two presses send that one process an ordinary quit request, once, after the worker has checked it is still the program you were shown. Nothing is stopped automatically and nothing stronger is ever sent. Only the program and, where certain, its script name are shown; arguments never leave the worker. `AGENTGUARD_GROWTH_WATCH=0` turns it off. Free on every plan.

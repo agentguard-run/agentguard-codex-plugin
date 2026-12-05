@@ -135,7 +135,7 @@ async function main() {
           // The person's own choice, from the pane or their terminal. Answered later; the drain never waits on it.
           const refused = {ok: false, outcome: 'refused', reason: 'The memory watch is not running.'};
           if (!growth) { writeMessage(output, refused); continue; }
-          void growth.stopProcess(Number(message.pid), message.name).then(result => writeMessage(output, result)).catch(() => { try { writeMessage(output, refused); } catch {} });
+          void growth.stopProcess(message.id, message.name).then(result => writeMessage(output, result)).catch(() => { try { writeMessage(output, refused); } catch {} });
           continue;
         }
         if (message.control === 'effective-license') {
