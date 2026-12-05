@@ -1,6 +1,6 @@
 # AgentGuard directory submission pack
 
-Prepared for version 0.7.11 on 2026-12-04 (first prepared for 0.4.0 on 2026-10-06). This is a review pack, not a submitted or approved listing. No directory draft, publication or remote MCP deployment was created by preparing it.
+Prepared for version 0.7.12 on 2026-12-04 (first prepared for 0.4.0 on 2026-10-06). This is a review pack, not a submitted or approved listing. No directory draft, publication or remote MCP deployment was created by preparing it.
 
 ## Submission route
 
@@ -19,7 +19,7 @@ The proposed public developer name is AgentGuard. The publisher must select its 
 Listing values follow. Business identity verification remains pending.
 
 - Package name: `agentguard`.
-- Version: `0.7.11`.
+- Version: `0.7.12`.
 - Display name: `AgentGuard`.
 - Short description: `Tool policy and signed records`.
 - Developer name: `AgentGuard`.
@@ -63,7 +63,7 @@ Install the Node 22 runtime dependencies in the plugin root and follow the Codex
 - Static MCP-imported skills: none. The four skills are bundled files.
 - Demo recording URL: pending capture and public hosting. A local filename is not a production URL.
 
-The following annotation values describe each MCP tool, not the separate policy-edit skill or background license worker. Each tool uses the fixed local data root and accepts no arbitrary file or URL target. Six tools make no network call. The seventh, agent_score, is the only MCP tool that makes a hosted request: with the user's consent it sends questionnaire answers to the AgentGuard Score service at a validated origin and is annotated open-world. The offline tests compare file hashes before and after all seven calls.
+The following annotation values describe each MCP tool, not the separate policy-edit skill or background license worker. Each tool uses the fixed local data root and accepts no arbitrary file or URL target; verify_machine_record also reads the other AgentGuard host ledgers that workers on the same computer registered under the AgentGuard home. Seven tools make no network call. The eighth, agent_score, is the only MCP tool that makes a hosted request: with the user's consent it sends questionnaire answers to the AgentGuard Score service at a validated origin and is annotated open-world. The offline tests compare file hashes before and after all eight calls.
 
 ### get_status
 
@@ -88,6 +88,14 @@ Arguments: optional `fromSequence` and `limit`, at most 200. Result: `entries`, 
 It computes signature and hash verification from the local ledger and public verification key. It does not repair, re-sign or overwrite failed records, and never reads the private signing key. Verification is available without a paid license.
 
 Arguments: empty object. Result: `ok`, `entries`, `publicKeyHex`, `lastEntryHash`, with SDK verification failure details when applicable. A malformed physical ledger is an error, not a silently shortened valid chain.
+
+### verify_machine_record
+
+`readOnlyHint: true`, `openWorldHint: false`, `destructiveHint: false`, `idempotentHint: true`.
+
+It verifies every AgentGuard host ledger on the computer together (for example Claude Code and Codex): every signature and hash link of each ledger, and every cross anchor one ledger signed about another. It finds the ledgers through the pointers workers leave under the AgentGuard home, reads only public keys and ledgers, never a private key, and writes nothing. Verification is available without a paid license.
+
+Arguments: empty object. Result: `ok`, `reason` when refused, `complete`, `omittedChains` (a reason each, never a path), `missingRegistrations` (how many registered folders are gone, a count only), `chains` (fingerprint, hosts, entries, decisions, anchor rows, unanchored tail), `hosts`, `crossAnchorsVerified`, `unanchoredTailByChain`, `clockSkewWarnings`.
 
 ### export_receipts
 
@@ -734,7 +742,7 @@ Product facts for the reviewer:
 - Decision and outcome records include operator or host IDs needed to identify policies and link events. These identifiers may be sensitive even when no document text is present. Custodians choose where exported bundles go.
 - Private signing keys remain local and are never returned by the MCP reader. License keys remain in operator configuration or environment and are not placed in signed rows or MCP responses.
 - Session startup and explicit activation resolve licensing. Paid live sessions send bounded seat renewals outside hooks. Those requests include a license key and derived machine/session identifiers; the licensing service maintains the active-seat window. Do not claim that every plugin operation is offline.
-- Policy editing is a separate, explicit operator workflow. The four MCP audit tools do not change policies, license state, records or external services. The two score tools change nothing locally; `agent_score` is the only MCP tool that makes a hosted request, only with the user's consent, and that request carries the five questionnaire answers and the report-link choice, never the local policy, the decision ledger or the signing key.
+- Policy editing is a separate, explicit operator workflow. The MCP audit tools do not change policies, license state, records or external services. The two score tools change nothing locally; `agent_score` is the only MCP tool that makes a hosted request, only with the user's consent, and that request carries the five questionnaire answers and the report-link choice, never the local policy, the decision ledger or the signing key.
 - Current public privacy and terms pages, the selected business identity, dependency rights and the exact portal attestation wording require publisher confirmation. No box has been checked on the publisher's behalf.
 
 ## Verification status

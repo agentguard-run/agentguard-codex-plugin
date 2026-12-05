@@ -64,6 +64,23 @@ function burnPolicyModule() {
 }
 
 const {validatePolicy} = require('./policy-schema.cjs');
+const crossAnchor = require('./cross-anchor.cjs');
+
+// The public key beside the ledger, which other hosts' workers read while this
+// one starts. Written only when missing or different, and then whole: a
+// private temporary file in the same folder, renamed over the old one, so a
+// reader sees the old key or the new one and never a cut-off file.
+function writePublicKey(data, hex) {
+  const file = path.join(data, 'public-key.hex'), text = hex + '\n';
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isFile() && (stat.mode & 0o777) === 0o600 && fs.readFileSync(file, 'utf8') === text) return false;
+  } catch { /* Missing or unreadable: written below, and a rename that cannot happen throws there. */ }
+  const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try { fs.writeFileSync(temporary, text, {flag: 'wx', mode: 0o600}); fs.renameSync(temporary, file); }
+  finally { try { fs.unlinkSync(temporary); } catch { /* Renamed. */ } }
+  return true;
+}
 
 class Engine {
   constructor(options = {}) {
@@ -84,6 +101,15 @@ class Engine {
     // The team's shared caps client, attached by the worker. Its events wait
     // here and are signed inside the next request, so appends never race.
     this.teamCaps = null; this.teamCapsEvents = [];
+    // Every signed row goes through this one queue (see append), so two
+    // callers can never sign the same sequence.
+    this.appendQueue = Promise.resolve();
+    // Cross anchors (runtime/cross-anchor.cjs): the last head this chain
+    // signed for each other host chain, rebuilt from the ledger at start.
+    this.crossAnchorEnabled = options.crossAnchor;
+    this.lastAnchored = new Map(); this.anchorChain = Promise.resolve(); this.anchorTimer = null; this.anchoring = false;
+    this.anchorStats = {written: 0, unchanged: 0, failures: 0, skipped: 0};
+    this.requestsInFlight = 0; this.stopping = false;
   }
   attachTeamCaps(client) {
     this.teamCaps = client;
@@ -171,7 +197,7 @@ class Engine {
       ...(meta.agentId ? {agentId: meta.agentId} : {})}, 'allow', 'delegation');
     row.plugin = {...row.plugin, event: 'delegation', originTool, requester: typeof requester === 'string' && /^[a-f0-9]{64}$/.test(requester) ? requester : null, agentId: row.actor.agentId};
     let delegationEntryHash = null;
-    try { await this.append(row); delegationEntryHash = this.previousHash; }
+    try { delegationEntryHash = (await this.appendSigned(row)).entryHash; }
     catch { this.keepAside(row); }
     const state = {tainted: true, since: row.timestamp, originTool, delegationEntryHash};
     // Memory first: a file that cannot be written still marks the session here.
@@ -271,7 +297,10 @@ class Engine {
     await sdk.signDecision({ sequence: 0, previousHash: sdk.GENESIS_PREVIOUS_HASH,
       decision: this.basic({ toolName: 'signer-warmup', sessionId: 'local', toolUseId: 'warmup', gate: 'spend' }, 'allow', 'signer_warmup'),
       privateKey: this.privateKey, publicKey: this.publicKey });
-    fs.writeFileSync(path.join(this.loc.data, 'public-key.hex'), this.publicKey.toString('hex') + '\n', { mode: 0o600 });
+    writePublicKey(this.loc.data, this.publicKey.toString('hex'));
+    // Read once, so a row this worker signs never names another host or home.
+    this.host = hostContext().host;
+    this.anchorHome = require('./upgrade-moments.cjs').homeDirectory();
     this.logStore = new OwnedLogStore('ledger', { ...this.logOptions, home: this.loc.data, publicKeyHex: this.publicKey.toString('hex') });
     const {entries, integrity} = await this.logStore.recover(this.publicKey.toString('hex'));
     this.sequence = entries.length; this.previousHash = entries.at(-1)?.entryHash ?? sdk.GENESIS_PREVIOUS_HASH;
@@ -289,6 +318,7 @@ class Engine {
     for (const entry of entries) {
       const decision = entry.decision, meta = decision.plugin;
       this.tally.observe(decision);
+      crossAnchor.remember(this.lastAnchored, decision);
       if (!meta) continue;
       if (meta.event === 'decision') {
         if (meta.gate === 'spend' && decision.action !== 'block' && meta.chargedCents) this.addCharge(decision.actor, meta.chargedCents);
@@ -309,8 +339,8 @@ class Engine {
       decision.enforcementMode = 'shadow';
       decision.plugin.event = 'integrity';
       decision.plugin.integrity = integrity;
-      await this.append(decision);
-      this.logStore.clearRecoveredFailureAfter(this.sequence - 1);
+      const entry = await this.appendSigned(decision);
+      this.logStore.clearRecoveredFailureAfter(entry.sequence);
     }
     // Import deferred events only after validating the existing chain.
     await this.drainSpool();
@@ -404,27 +434,42 @@ class Engine {
     if (typeof runId !== 'string' || !/^[A-Za-z0-9_.:-]{1,256}$/.test(runId)) throw new Error('benchmark_run_id_invalid');
     const decision = this.basic({toolName: 'benchmark', sessionId: 'operator', toolUseId: runId, gate: 'control'}, 'allow', granted ? 'benchmark_consent' : 'benchmark_consent_revoked');
     decision.plugin = {...decision.plugin, event: 'benchmark_consent', runId, granted: granted === true};
-    const sequence = this.sequence;
-    await this.append(decision);
+    // The row this call signed, whatever else was signed around it.
+    const {sequence, entryHash} = await this.appendSigned(decision);
     const file = path.join(this.loc.data, 'benchmark-consent.json');
     if (granted) {
       const temporary = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(temporary, JSON.stringify({version: 1, run_id: runId, sequence, entry_hash: this.previousHash, issued_at: decision.timestamp}) + '\n', {flag: 'wx', mode: 0o600});
+      fs.writeFileSync(temporary, JSON.stringify({version: 1, run_id: runId, sequence, entry_hash: entryHash, issued_at: decision.timestamp}) + '\n', {flag: 'wx', mode: 0o600});
       fs.renameSync(temporary, file);
     } else { try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
-    return {sequence, entryHash: this.previousHash, granted: granted === true};
+    return {sequence, entryHash, granted: granted === true};
   }
   async append(decision) {
+    await this.appendSigned(decision);
+    return decision;
+  }
+  // One queue for every signed row: hook decisions, receipts, consent rows,
+  // Team caps rows and cross anchors. The worker answers hooks one at a time,
+  // but some callers are not awaited by it (benchmark consent, clear-origin,
+  // the anchor timer), and a row signed from a stale sequence is refused by the
+  // log. Resolves the signed entry. A failed row leaves the queue usable.
+  appendSigned(decision) {
+    const run = this.appendQueue.then(() => this.appendNow(decision));
+    this.appendQueue = run.catch(() => {});
+    return run;
+  }
+  async appendNow(decision) {
     const entry = await sdk.signDecision({ sequence: this.sequence, decision, previousHash: this.previousHash, privateKey: this.privateKey, publicKey: this.publicKey });
     await this.logStore.append(entry); this.sequence++; this.previousHash = entry.entryHash;
-    if (this.v1Journal) {
+    // A cross anchor is a control row about other chains, never a decision.
+    if (this.v1Journal && decision.plugin?.event !== crossAnchor.EVENT) {
       // Another agent's message entered the session: the open format's own kind,
       // with the requester (already a keyed digest here) and the receiving agent salted.
       if (decision.plugin?.event === 'delegation') await this.v1Journal.writer.recordDelegation({requester: decision.plugin.requester ?? null, delegate: decision.actor.agentId}, {legacyEntry: entry});
       else await this.v1Journal.writer.recordDecision(decision, {legacyEntry: entry, provider: 'plugin'});
     }
     this.tally.observe(decision);
-    return decision;
+    return entry;
   }
   // A fresh cumulative closing receipt after each period of activity.
   // Repeated endings without changes are idempotent. Deferred events are recorded
@@ -438,7 +483,64 @@ class Engine {
     catch { result = {receipt: 'failed'}; }
     // Older requests that waited for a worker come after this one, which knows more.
     try { await this.drainReceiptSpool(); } catch { /* Read again at the next request or start. */ }
+    // Other hosts' heads are anchored after the reply is written, never before it.
+    if (this.anchoring && result?.receipt === 'appended') setImmediate(() => { void this.anchorPeers('session_receipt'); });
     return result;
+  }
+  // Cross anchors: one record per machine (runtime/cross-anchor.cjs).
+  // Started by the worker after its start, never by a bare Engine.
+  // Off unless AGENTGUARD_CROSS_ANCHOR=1 (see enabled in cross-anchor.cjs).
+  startAnchoring() {
+    if (this.anchoring || !(this.crossAnchorEnabled ?? crossAnchor.enabled())) return false;
+    this.anchoring = true;
+    this.anchorTimer = setInterval(() => { void this.anchorPeers('periodic'); }, crossAnchor.PERIOD_MS);
+    this.anchorTimer.unref?.();
+    void this.anchorPeers('startup');
+    return true;
+  }
+  stopAnchorTimer() { clearInterval(this.anchorTimer); this.anchorTimer = null; }
+  // The last anchor before this worker stops. Never throws.
+  async stopAnchoring() {
+    if (!this.anchoring) return null;
+    this.stopAnchorTimer(); this.anchoring = false;
+    return this.anchorPeers('shutdown');
+  }
+  // The worker's stop, inside the daemon's 1.5 s limit. Decisions already
+  // signed are made durable first; then the last anchor goes in without
+  // waiting for a quiet moment (and is skipped while a hook is still being
+  // answered, as is any anchor already waiting); then that anchor is made
+  // durable too.
+  async drainForStop() {
+    this.stopping = true;
+    await this.flush();
+    await this.stopAnchoring();
+    return this.flush();
+  }
+  // One anchor attempt after any already running. Never throws and never
+  // changes a decision: a failure is only counted in anchorStats.
+  anchorPeers(trigger) {
+    const run = this.anchorChain.then(() => this.anchorOnce(trigger));
+    this.anchorChain = run;
+    return run;
+  }
+  async anchorOnce(trigger) {
+    try {
+      if (!this.logStore || this.logStore.closed) return null;
+      // A hook being answered goes first: the anchor waits for a quiet moment.
+      for (let waited = 0; this.requestsInFlight > 0 && waited < crossAnchor.QUIET_WAIT_MS && !this.stopping; waited += 10) await new Promise(resolve => setTimeout(resolve, 10));
+      // A stopping worker never waits: with a hook still in flight it skips the anchor.
+      if (this.stopping && this.requestsInFlight > 0) { this.anchorStats.skipped++; return null; }
+      const {heads} = crossAnchor.discoverPeerHeads({home: this.anchorHome, selfData: this.loc.data, selfFingerprint: this.logStore.fingerprint});
+      const anchors = crossAnchor.planAnchors(heads, this.lastAnchored);
+      if (!anchors) { this.anchorStats.unchanged++; return null; }
+      const row = crossAnchor.anchorRow(this, trigger, anchors);
+      const entry = await this.appendSigned(row);
+      crossAnchor.remember(this.lastAnchored, row);
+      this.anchorStats.written++;
+      // Made durable in the background, so the other hosts can anchor it back.
+      this.logStore.afterReply();
+      return entry;
+    } catch { this.anchorStats.failures++; return null; }
   }
   async writeReceipt({sessionId, transcriptPath}) {
     const id = identifier(sessionId, null);
@@ -452,8 +554,8 @@ class Engine {
     const row = this.basic({toolName: workReceipt.RECEIPT_EVENT, sessionId: id, toolUseId: crypto.randomUUID(), gate: 'control'}, 'allow', workReceipt.RECEIPT_EVENT);
     row.plugin = {...row.plugin, event: workReceipt.RECEIPT_EVENT, receipt,
       ...(previous ? {previousReceiptId: previous.decisionId} : {})};
-    await this.append(row);
-    return {receipt: 'appended', sequence: this.sequence - 1, entryHash: this.previousHash};
+    const entry = await this.appendSigned(row);
+    return {receipt: 'appended', sequence: entry.sequence, entryHash: entry.entryHash};
   }
   // Model switches the PostModelSwitch hook left in the pending file, one signed
   // row each in the order they happened: model names, how the switch happened
@@ -640,7 +742,10 @@ class Engine {
     }
     if (reschedule) this.scheduleReads();
   }
-  async close() { try { await this.v1Journal?.close(); } finally { await this.logStore.close(); } }
+  async close() {
+    await this.stopAnchoring();
+    try { await this.v1Journal?.close(); } finally { await this.logStore.close(); }
+  }
   // summary is one plain sentence from the rule that stopped the call (a Burn finding, the guard pack message
   // or the cap), so the notification can say why in words; it never carries tool input.
   notifyStop(config, decision, ruleIds, summary) {
@@ -679,7 +784,13 @@ class Engine {
     for (const line of text.split('\n').filter(Boolean)) await this.failure(withoutTransient(JSON.parse(line)), 'deferred_fail_open');
     fs.unlinkSync(batch);
   }
+  // Requests being answered, so a cross anchor waits for a quiet moment.
   async handle(message) {
+    this.requestsInFlight++;
+    try { return await this.handleRequest(message); }
+    finally { this.requestsInFlight -= 1; }
+  }
+  async handleRequest(message) {
     // When the last call arrived: a session is read in a quiet moment (readAt).
     this.lastRequestAt = Date.now();
     const meta = {host: hostContext().host, ...message.meta};

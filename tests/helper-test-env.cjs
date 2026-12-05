@@ -12,8 +12,11 @@ for (const directory of [home, agentguard, data]) fs.mkdirSync(directory, {mode:
 
 // A fresh default per test process also isolates in-process Engine.init(): its
 // registerLedger() uses AGENTGUARD_HOME, independently of locations().data.
+// Workers in tests do not cross anchor each other's chains: one test process
+// starts many hosts in one home, and those rows would change every count.
+// tests/machine-record.test.cjs turns anchoring on where it is the subject.
 Object.assign(process.env, {HOME: home, AGENTGUARD_HOME: agentguard,
-  PLUGIN_DATA: data, AGENTGUARD_NOTIFY_SUPPRESS: '1'});
+  PLUGIN_DATA: data, AGENTGUARD_NOTIFY_SUPPRESS: '1', AGENTGUARD_CROSS_ANCHOR: '0'});
 if (process.platform === 'win32') process.env.USERPROFILE = home;
 for (const key of ['PLUGIN_ROOT', 'CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA',
   // A license key set as the plugin option in the session running the tests
@@ -38,6 +41,7 @@ function isTemporary(directory) {
 
 function testEnv(source = process.env) {
   const env = {...source, AGENTGUARD_NOTIFY_SUPPRESS: '1'};
+  env.AGENTGUARD_CROSS_ANCHOR ??= '0';
   env.AGENTGUARD_HOME ||= agentguard;
   env.HOME = isTemporary(env.HOME) ? env.HOME : home;
   if (process.platform === 'win32') env.USERPROFILE = env.HOME;

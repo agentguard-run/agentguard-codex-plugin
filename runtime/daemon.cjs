@@ -17,7 +17,7 @@ function stop(responsePath) {
       // Grants this worker still holds go back to the team; a release that
       // does not finish in time is closed by the server after the next day.
       await Promise.race([
-        Promise.all([engine?.flush(), health?.persist(), live?.persist(), teamCaps?.releaseAll().catch(() => {})]),
+        Promise.all([engine?.drainForStop(), health?.persist(), live?.persist(), teamCaps?.releaseAll().catch(() => {})]),
         new Promise(resolve => { timer = setTimeout(resolve, 1500); }),
       ]);
     } catch { /* An unconfirmed tail is reconciled at the next startup. */ }
@@ -44,6 +44,10 @@ async function main() {
   engine = new Engine(); await engine.init();
   // A bad signature found after the start stops this worker; the next start refuses that ledger.
   void engine.signatureCheck.then(result => { if (result.ok === false) void stop(); });
+  // One record per machine: this chain anchors the other hosts' confirmed heads
+  // now, every five minutes, after a session receipt and before it stops. Off
+  // the reply path; a failure is counted, never part of a decision.
+  engine.startAnchoring();
   // Team caps: reserve and release run here, in the background, never in a hook.
   teamCaps = new (require('./team-caps.cjs').TeamCapsClient)({data: loc.data});
   engine.attachTeamCaps(teamCaps);

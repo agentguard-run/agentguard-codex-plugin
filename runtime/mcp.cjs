@@ -50,6 +50,7 @@ const schemas = {
   get_status: { type: 'object', properties: { day: { type: 'string', description: 'UTC day, YYYY-MM-DD. Defaults to today.' }, sessionId: {type: 'string', description: 'Current host session identifier.'} }, additionalProperties: false },
   list_decisions: { type: 'object', properties: { fromSequence: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: PAGE_LIMIT } }, additionalProperties: false },
   verify_chain: { type: 'object', properties: {}, additionalProperties: false },
+  verify_machine_record: { type: 'object', properties: {}, additionalProperties: false },
   export_receipts: { type: 'object', properties: { sessionId: {type: 'string', description: 'Current host session identifier.'}, fromSequence: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: PAGE_LIMIT } }, additionalProperties: false },
   get_work_receipt: { type: 'object', properties: { sessionId: {type: 'string', description: 'Host session identifier of the session whose receipt to return. Defaults to the latest receipt.'} }, additionalProperties: false },
   agent_score_questions: { type: 'object', properties: {}, additionalProperties: false },
@@ -59,6 +60,7 @@ const descriptions = {
   get_status: 'Read recorded host, license tier, seat count and limit, seat storage and verification status, expiry, effective mode, shadow reason, daily signed decision totals, fail-open counts and rates for the last hour and since worker start, and the local quiet display preference. License and health reads are offline.',
   list_decisions: 'Read a bounded page of content-free tool decision summaries from the local ledger.',
   verify_chain: 'Verify every local ledger signature and hash link against the local public verification key; never accesses private keys.',
+  verify_machine_record: 'Verify every AgentGuard host chain on this machine together (for example Claude Code and Codex): every row signature and hash link of each chain, and every cross anchor one chain signed about another, which shows a chain deleted, cut back or rewritten after another chain anchored it. Returns ok and a reason, whether every registered chain could be read, per-chain and per-host counts, anchors verified, rows not yet anchored by another chain, and clock warnings. Free, offline and read-only; reads only public keys and ledgers, never private keys, and returns no folder paths.',
   export_receipts: 'With a valid paid license, return a page of signed content-free receipts and the public verification key for a records custodian. No files are written. Concatenate pages to verify the complete chain.',
   get_work_receipt: 'Return the signed work receipt of one finished session (the latest receipt when no sessionId is given): counts only, namely first and last activity time, tokens Burn recorded, sub-agents started, finished and ended without finishing, AgentGuard decisions by result, how many messages from other agents entered the session (only when any did), the Burn policy mode and the plugin version. Includes the row signature, whether it is valid and whether the whole local chain verifies against the local public verification key. Offline and read-only; never accesses private keys.',
   agent_score_questions: 'Return the AgentGuard Score questionnaire (intro, question ids, wording, options) and serviceOrigin, the validated address of the service that agent_score would call, so the agent can ask the user and name the destination before scoring. Offline; makes no request.',
@@ -115,6 +117,14 @@ const RECORDED_FIELDS = {
 };
 // A model switch row: which model, to which, how and the estimate (runtime/model-switch.cjs).
 Object.assign(RECORDED_FIELDS, require('./model-switch.cjs').RECORDED_FIELDS);
+// A cross anchor row: the confirmed heads of the other host chains on this
+// machine, keys, sequences and hashes only (runtime/cross-anchor.cjs).
+const crossAnchor = require('./cross-anchor.cjs');
+Object.assign(RECORDED_FIELDS, {
+  anchorVersion: value => value === crossAnchor.ANCHOR_VERSION,
+  trigger: value => crossAnchor.TRIGGERS.includes(value),
+  anchors: value => crossAnchor.validAnchors(value),
+});
 for (const key of Object.keys(RECORDED_FIELDS)) PLUGIN_KEYS.add(key);
 // Rows a worker from before 0.6.0 signed while a 0.6.0 to 0.7.2 hook was talking
 // to it carry the hook's working fields (that worker signs every field it is
@@ -143,6 +153,11 @@ for (const key of require('./common.cjs').WORKING_FIELDS) {
 // A work receipt's counts, on its own `session_receipt` control row only, held
 // to the schema the worker signs with (runtime/work-receipt.cjs).
 PLUGIN_KEYS.add('receipt');
+// Rows get_status never counts as decisions: the integrity note, a work
+// receipt, a benchmark run's consent and a cross anchor. The machine verifier
+// counts with the same set.
+const machineVerify = require('./machine-verify.cjs');
+const NOT_DECISIONS = machineVerify.NOT_DECISION_EVENTS;
 const GUARD_RULES = new Map(RULES.map(rule => [rule.id, rule]));
 
 function validateGuardMetadata(metadata) {
@@ -188,6 +203,10 @@ function validateEntry(entry) {
     if (metadata?.receipt !== undefined || metadata?.event === RECEIPT_EVENT) {
       if (metadata !== decision.plugin || metadata.event !== RECEIPT_EVENT || metadata.gate !== 'control' || metadata.receipt === undefined) throw new Error('Work receipt metadata is invalid.');
       validateReceipt(metadata.receipt);
+    }
+    const anchorFields = ['anchorVersion', 'trigger', 'anchors'];
+    if (metadata?.event === crossAnchor.EVENT || anchorFields.some(key => metadata?.[key] !== undefined)) {
+      if (metadata !== decision.plugin || metadata.event !== crossAnchor.EVENT || metadata.gate !== 'control' || anchorFields.some(key => metadata[key] === undefined)) throw new Error('Cross anchor metadata is invalid.');
     }
     if (metadata?.integrity !== undefined && (!metadata.integrity || typeof metadata.integrity !== 'object' || Array.isArray(metadata.integrity) || Object.keys(metadata.integrity).some(key => !['reason', 'confirmedSequence', 'confirmedHash', 'recoveredHeadHash', 'recoveredRows', 'truncatedBytes', 'checkpointMissing'].includes(key)))) throw new Error('Integrity metadata schema is invalid.');
     if (metadata?.chargedWindows !== undefined && (!Array.isArray(metadata.chargedWindows) || metadata.chargedWindows.some(window => !window || typeof window !== 'object' || Array.isArray(window) || Object.keys(window).some(key => !['scopeKey', 'window', 'windowStart'].includes(key))))) throw new Error('Plugin budget metadata schema is invalid.');
@@ -469,6 +488,12 @@ function createReader(options = {}) {
     }
     if (name === 'agent_score') return agentScore(args, options);
     if (name === 'verify_chain') return (await verifyLedger()).verification;
+    if (name === 'verify_machine_record') {
+      // The chains come from the pointers in AgentGuard's home, never from this host's environment.
+      const home = options.agentguardHome || require('./upgrade-moments.cjs').homeDirectory();
+      try { return await machineVerify.verifyMachineRecord(machineVerify.loadLocalMachineRecord({home, ownData: dataDir}), {sdk}); }
+      catch { return {ok: false, reason: 'machine_record_unreadable'}; }
+    }
     if (name === 'get_work_receipt') {
       // First find the receipt, which costs one parse of each row. The chain is checked only when there is one.
       let entry = null;
@@ -502,7 +527,8 @@ function createReader(options = {}) {
         if (d.plugin?.event === 'integrity') integrityEvents++;
         if (failOpen(d)) failOpenEvents++;
         if (d.entryType === 'outcome') outcomes++;
-        if (['outcome', 'settlement'].includes(d.entryType) || ['integrity', RECEIPT_EVENT].includes(d.plugin?.event)) return;
+        // Outcomes and control rows about the record itself are not decisions.
+        if (['outcome', 'settlement'].includes(d.entryType) || NOT_DECISIONS.has(d.plugin?.event)) return;
         decisions++;
         hostCounts[hostName] = (hostCounts[hostName] || 0) + 1;
         if (d.action === 'block') blocks++;

@@ -338,11 +338,11 @@ test('supplemental S5: actor tampering fails verification and export without rew
   assert.deepEqual(safeSnapshot(f.data), before);
 });
 
-test('all seven MCP annotations match their behavior and reject open-ended targets', async t => {
+test('all eight MCP annotations match their behavior and reject open-ended targets', async t => {
   const f = await setup(t);
   await f.signedPair();
   const before = safeSnapshot(f.data);
-  assert.deepEqual(TOOLS.map(tool => tool.name), ['get_status', 'list_decisions', 'verify_chain', 'export_receipts', 'get_work_receipt', 'agent_score_questions', 'agent_score']);
+  assert.deepEqual(TOOLS.map(tool => tool.name), ['get_status', 'list_decisions', 'verify_chain', 'verify_machine_record', 'export_receipts', 'get_work_receipt', 'agent_score_questions', 'agent_score']);
   for (const tool of TOOLS) {
     assert.deepEqual(tool.annotations, tool.name === 'agent_score' ? {readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true} : {readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false});
     // agent_score without consent refuses offline; that is the bounded call for this loop.
