@@ -11,22 +11,39 @@ not expressly name is licensed under this Section 1; the enumeration above is
 illustrative, and adding a file to the package does not place it outside these
 terms.
 
-This software is licensed by Dunecrest Ventures Inc. ("Licensor") subject to the
-following thresholds:
+This software is licensed by Dunecrest Ventures Inc. ("Licensor") on the
+following terms:
 
-  (a) Evaluation Use. Internal evaluation, prototyping, and non-commercial
-      development at any call volume.
+  (a) Free Use. You may install and run this software without fee, at any
+      call volume, including for production and commercial work and work
+      you do for your clients, on computers or cloud environments you own,
+      lease or control, if you are (i) an individual using it
+      independently, and not as an employee or contractor of an
+      organization that exceeds the limit in (ii), or (ii) an organization
+      in which no more than ten (10) people use it. A person uses this
+      software if they run it or direct agents it governs, whether as an
+      employee or a contractor, and whether the agents run attended or
+      unattended. An organization includes its affiliates under common
+      control.
 
-  (b) Free Production Threshold. Production deployments processing 10,000
-      or fewer enforcement calls per calendar month, in aggregate across
-      all instances operated by the licensee, are permitted under this
-      License without additional fee.
+  (b) Verifying a Record. Anyone who receives a record exported by this
+      software may install and run this software solely to verify that
+      record, without fee. Doing only that does not count toward the limit
+      in (a) or (d).
 
-  (c) Commercial License Required. Production deployments processing more
-      than 10,000 enforcement calls per calendar month, deployments
-      operated for the benefit of third parties as a service, redistribution,
-      sublicensing, public hosting, and republication each require a
-      separate commercial license agreement with Licensor.
+  (c) Dependencies. The grants in (a) and (b), and a paid plan under (d),
+      extend to the copies of @agentguard-run/burn and @agentguard-run/spend
+      that this package installs as its dependencies, when they are used
+      through this package. Any other use of those packages is governed by
+      their own licenses.
+
+  (d) Commercial License Required. Use by more than ten (10) people in one
+      organization, operating this software for the benefit of third
+      parties as a service, redistribution, sublicensing, public hosting,
+      and republication each require a commercial license agreement with
+      Licensor. A paid AgentGuard plan that covers every person who uses
+      this software in your organization is such an agreement for use by
+      more than ten (10) people in your organization.
 
 Commercial-license inquiries: invest@agentguard.run
 

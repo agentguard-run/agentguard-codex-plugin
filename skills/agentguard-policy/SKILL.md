@@ -88,10 +88,13 @@ environment variable selects a different key, explain the precedence without
 revealing either key. Report the returned tier, seats used and limit, expiry,
 effective mode, and reason. An unavailable value is unknown, not zero.
 
-Free uses the local policy, default enforce, on one machine without a key or
-account. It includes local signed receipts and Burn. Add a key for Solo or Team:
-Solo adds your policy synced to up to three machines, the dashboard, receipts export and email support;
-Team adds org policy and seats from three people. Team is the only trial, with a card.
+Free uses the local policy, default enforce, on each computer by itself
+(nothing links your computers), without a key or account. It includes local signed receipts, receipt export and Burn; export is
+free on every plan. Add a key for Solo or Team: Solo ($96 a year, shown as $8 a
+month, billed yearly only) adds your policy synced to up to three machines, the
+dashboard and email support; Team ($19.90 per seat per month or $199 per seat
+per year) adds org policy and seats from three people. Team is the only trial,
+with a card.
 Existing Growth and Pro keys remain supported. A policy requesting shadow
 remains shadow. A configured invalid or expired key selects shadow with
 `license_required`; an exceeded seat limit selects shadow with `seat_limit`.

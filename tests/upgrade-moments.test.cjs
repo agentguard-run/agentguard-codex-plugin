@@ -27,7 +27,9 @@ test('a Free enforced STOP gets one exact Solo line per rolling week, separate f
   const {home} = fixture(t), now = Date.parse('2026-09-22T12:00:00Z');
   const first = stopMoment(denied, free, {home, now});
   assert.equal(first.systemMessage, SOLO_LINE); assert.deepEqual(first.hookSpecificOutput, denied.hookSpecificOutput);
-  assert.equal(SOLO_LINE, 'Refused and signed on this machine. Free stays fully enforced here. Solo runs this same policy on up to three machines and exports these signed receipts: $19 a month, agentguard.run/pricing. Dismiss for good with quiet on.');
+  // Export is free on every plan, so the line sells what Solo adds, at the live price.
+  assert.equal(SOLO_LINE, 'Refused and signed on this machine. Free stays fully enforced here. Solo syncs this same policy to up to three machines, with the dashboard: $8 a month billed yearly, agentguard.run/pricing. Dismiss for good with quiet on.');
+  assert.doesNotMatch(SOLO_LINE, /export/i);
   assert.equal(stopMoment(denied, free, {home, now: now + WEEK - 1}).systemMessage, undefined);
   assert.equal(stopMoment(denied, free, {home, now: now - 1}).systemMessage, undefined);
   assert.equal(stopMoment(denied, free, {home, now: now + WEEK}).systemMessage, SOLO_LINE);

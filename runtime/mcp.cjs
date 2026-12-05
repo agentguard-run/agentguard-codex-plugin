@@ -51,7 +51,8 @@ const schemas = {
   list_decisions: { type: 'object', properties: { fromSequence: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: PAGE_LIMIT } }, additionalProperties: false },
   verify_chain: { type: 'object', properties: {}, additionalProperties: false },
   verify_machine_record: { type: 'object', properties: {}, additionalProperties: false },
-  export_receipts: { type: 'object', properties: { sessionId: {type: 'string', description: 'Current host session identifier.'}, fromSequence: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: PAGE_LIMIT } }, additionalProperties: false },
+  export_machine_record: { type: 'object', properties: { signerFingerprint: { type: 'string', pattern: '^[a-f0-9]{16}$', description: 'Omit for the manifest. Give a chain fingerprint from the manifest to page that chain\'s signed rows.' }, entryCount: { type: 'integer', minimum: 0, description: 'Required with signerFingerprint: the chain\'s entryCount from the manifest.' }, lastEntryHash: { type: ['string', 'null'], pattern: '^[a-f0-9]{64}$', description: 'Required with signerFingerprint: the chain\'s lastEntryHash from the manifest (null for a chain with no rows).' }, fromSequence: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: PAGE_LIMIT } }, additionalProperties: false },
+  export_receipts: { type: 'object', properties: { sessionId: {type: 'string', description: 'Accepted for older callers and ignored: export does not depend on the session or its license.'}, fromSequence: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: PAGE_LIMIT } }, additionalProperties: false },
   get_work_receipt: { type: 'object', properties: { sessionId: {type: 'string', description: 'Host session identifier of the session whose receipt to return. Defaults to the latest receipt.'} }, additionalProperties: false },
   agent_score_questions: { type: 'object', properties: {}, additionalProperties: false },
   agent_score: { type: 'object', properties: { answers: { type: 'object', description: 'Answers to every questionnaire question keyed by question id: select questions take one of the published option strings, yes/no questions take true or false.' }, consent: { type: 'boolean', description: 'Must be true. Confirms the user agreed, after being shown the answers and the serviceOrigin returned by agent_score_questions, that the five answers are sent to the AgentGuard Score service at that origin.' }, createShare: { type: 'boolean', description: 'Default false. True only when the user separately asked for a hosted report link, which stores the answers and score on the service and is visible to anyone who has the link.' }, openReport: { type: 'boolean', description: 'Only together with createShare: after a successful score, open the finished report in the default browser on this machine. Nothing else is launched.' } }, required: ['answers', 'consent'], additionalProperties: false },
@@ -61,7 +62,8 @@ const descriptions = {
   list_decisions: 'Read a bounded page of content-free tool decision summaries from the local ledger.',
   verify_chain: 'Verify every local ledger signature and hash link against the local public verification key; never accesses private keys.',
   verify_machine_record: 'Verify every AgentGuard host chain on this machine together (for example Claude Code and Codex): every row signature and hash link of each chain, and every cross anchor one chain signed about another, which shows a chain deleted, cut back or rewritten after another chain anchored it. Returns ok and a reason, whether every registered chain could be read, per-chain and per-host counts, anchors verified, rows not yet anchored by another chain, and clock warnings. Free, offline and read-only; reads only public keys and ledgers, never private keys, and returns no folder paths.',
-  export_receipts: 'With a valid paid license, return a page of signed content-free receipts and the public verification key for a records custodian. No files are written. Concatenate pages to verify the complete chain.',
+  export_machine_record: 'Export every AgentGuard host chain on this machine as one bundle in the format verify_machine_record checks (agentguard-machine-record-v1), for a records custodian. Called with no arguments it verifies the whole record and returns the manifest: each chain\'s fingerprint, public key, hosts, row count, first and last time and last hash, with a summary. Called with a chain\'s signerFingerprint, its entryCount and lastEntryHash from the manifest, fromSequence and limit (at most 200) it returns that chain\'s exact signed rows up to the manifest\'s row count; follow nextSequence until it is null. A page checks that chain\'s row numbers and links from row 0, the signature of each row it returns and that the chain still has the manifest\'s last hash; it does not check the other chains or the anchors, which the manifest call checks. A manifest call on a record that does not verify or is incomplete is refused with the verification answer. For a large record, the local command node runtime/verify.cjs machine-export FILE writes the whole bundle to a file and machine-verify FILE checks one offline. Free on every plan, offline and read-only; never returns private keys or folder paths, and writes no files.',
+  export_receipts: 'Return a page of signed content-free receipts and the public verification key for a records custodian. Free on every plan, with or without a license. Refused when the local chain does not verify. No files are written. Concatenate pages to verify the complete chain.',
   get_work_receipt: 'Return the signed work receipt of one finished session (the latest receipt when no sessionId is given): counts only, namely first and last activity time, tokens Burn recorded, sub-agents started, finished and ended without finishing, AgentGuard decisions by result, how many messages from other agents entered the session (only when any did), the Burn policy mode and the plugin version. Includes the row signature, whether it is valid and whether the whole local chain verifies against the local public verification key. Offline and read-only; never accesses private keys.',
   agent_score_questions: 'Return the AgentGuard Score questionnaire (intro, question ids, wording, options) and serviceOrigin, the validated address of the service that agent_score would call, so the agent can ask the user and name the destination before scoring. Offline; makes no request.',
   agent_score: 'With the user\'s consent, send the five questionnaire answers to the AgentGuard Score service at the serviceOrigin returned by agent_score_questions (https://agentguard.run unless AGENTGUARD_SCORE_URL is set) and return the score, tier, category breakdown and factors with recommendations. A hosted report link is created only when createShare is true. This is the only MCP tool in this server that makes a hosted request; the request does not include local policy, the decision ledger or the signing key, and the tool reads no local files and writes nothing. It is not read-only because a requested report link is stored by the service. With openReport true, the server launches the operating system browser opener with the report address as a single argument, only after a successful score and only when createShare is also true; AGENTGUARD_NO_BROWSER=1 disables it.',
@@ -208,6 +210,8 @@ function validateEntry(entry) {
     if (metadata?.event === crossAnchor.EVENT || anchorFields.some(key => metadata?.[key] !== undefined)) {
       if (metadata !== decision.plugin || metadata.event !== crossAnchor.EVENT || metadata.gate !== 'control' || anchorFields.some(key => metadata[key] === undefined)) throw new Error('Cross anchor metadata is invalid.');
     }
+    // Read ahead of being written: a chain_retired row is a control row on the decision itself, never a decision.
+    if (metadata?.event === machineVerify.CHAIN_RETIRED_EVENT && (metadata !== decision.plugin || metadata.gate !== 'control')) throw new Error('Chain retirement metadata is invalid.');
     if (metadata?.integrity !== undefined && (!metadata.integrity || typeof metadata.integrity !== 'object' || Array.isArray(metadata.integrity) || Object.keys(metadata.integrity).some(key => !['reason', 'confirmedSequence', 'confirmedHash', 'recoveredHeadHash', 'recoveredRows', 'truncatedBytes', 'checkpointMissing'].includes(key)))) throw new Error('Integrity metadata schema is invalid.');
     if (metadata?.chargedWindows !== undefined && (!Array.isArray(metadata.chargedWindows) || metadata.chargedWindows.some(window => !window || typeof window !== 'object' || Array.isArray(window) || Object.keys(window).some(key => !['scopeKey', 'window', 'windowStart'].includes(key))))) throw new Error('Plugin budget metadata schema is invalid.');
   }
@@ -222,6 +226,9 @@ function assertArgs(name, args) {
   if (args.fromSequence !== undefined && (!Number.isSafeInteger(args.fromSequence) || args.fromSequence < 0)) throw new Error('fromSequence must be a non-negative integer.');
   if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > PAGE_LIMIT)) throw new Error('limit must be an integer from 1 to 200.');
   if (args.day !== undefined && (typeof args.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(args.day) || !Number.isFinite(Date.parse(args.day)) || new Date(args.day).toISOString().slice(0, 10) !== args.day)) throw new Error('day must be a valid UTC date.');
+  if (args.entryCount !== undefined && (!Number.isSafeInteger(args.entryCount) || args.entryCount < 0)) throw new Error('entryCount must be a non-negative integer from the manifest.');
+  if (args.lastEntryHash !== undefined && args.lastEntryHash !== null && (typeof args.lastEntryHash !== 'string' || !/^[a-f0-9]{64}$/.test(args.lastEntryHash))) throw new Error('lastEntryHash must be a chain hash from the manifest, or null.');
+  if (args.signerFingerprint !== undefined && (typeof args.signerFingerprint !== 'string' || !/^[a-f0-9]{16}$/.test(args.signerFingerprint))) throw new Error('signerFingerprint must be a chain fingerprint from the manifest.');
   if (name === 'agent_score' && args.createShare !== undefined && typeof args.createShare !== 'boolean') throw new Error('createShare must be true or false.');
   if (name === 'agent_score' && args.openReport !== undefined && typeof args.openReport !== 'boolean') throw new Error('openReport must be true or false.');
   // answers and consent are checked inside agentScore so that a missing or
@@ -494,6 +501,16 @@ function createReader(options = {}) {
       try { return await machineVerify.verifyMachineRecord(machineVerify.loadLocalMachineRecord({home, ownData: dataDir}), {sdk}); }
       catch { return {ok: false, reason: 'machine_record_unreadable'}; }
     }
+    if (name === 'export_machine_record') {
+      // Free on every plan: no license state is read. A manifest first, then pages per chain.
+      const machineExport = require('./machine-export.cjs');
+      const home = options.agentguardHome || require('./upgrade-moments.cjs').homeDirectory();
+      try {
+        if (args.signerFingerprint === undefined) return await machineExport.exportManifest({home, ownData: dataDir, sdk});
+        return await machineExport.exportPage({home, ownData: dataDir, sdk, signerFingerprint: args.signerFingerprint,
+          entryCount: args.entryCount, lastEntryHash: args.lastEntryHash, fromSequence: args.fromSequence || 0, limit: args.limit || 100, validateRow: validateEntry});
+      } catch { return {ok: false, reason: 'machine_record_unreadable'}; }
+    }
     if (name === 'get_work_receipt') {
       // First find the receipt, which costs one parse of each row. The chain is checked only when there is one.
       let entry = null;
@@ -557,14 +574,7 @@ function createReader(options = {}) {
       const listed = pageOf(), tail = await scan(listed.visit);
       return { entries: listed.page.map(summary), nextSequence: listed.next(), totalEntries: tail.rows };
     }
-    // An export without a paid license is refused after one plain pass, before any signature is checked.
-    const entitlement = license(args, await scan());
-    if (!entitlement.paid) {
-      const error = new Error('Receipt export requires a paid license.');
-      error.code = entitlement.reason || 'license_required';
-      throw error;
-    }
-    // The page and the chain check come from the same pass, so the rows returned are rows that were verified.
+    // Export is free on every plan: no license state is read. The page and the chain check come from the same pass, so the rows returned are rows that were verified.
     const exported = pageOf(), {rows, verification} = await verifyLedger(exported.visit);
     if (!verification.ok) throw new Error('Ledger verification failed; export refused.');
     const nextSequence = exported.next();
@@ -631,10 +641,9 @@ async function handleRpc(request, reader) {
         const result = await reader.call(name, request.params?.arguments || {});
         // A refused or failed score call is a tool error that still carries
         // its structured reason, so the caller never mistakes it for a score.
-        const failed = name === 'agent_score' && result?.ok === false;
+        const failed = ['agent_score', 'export_machine_record'].includes(name) && result?.ok === false;
         return respond({ ...(failed ? {isError: true} : {}), content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
       } catch (error) {
-        if (['license_required', 'seat_limit'].includes(error.code)) return respond({isError: true, content: [{type: 'text', text: `${error.code}: verification is free; receipt export requires a valid paid license and an available seat.`}]});
         if (name === 'agent_score' || name === 'agent_score_questions') return respond({isError: true, content: [{type: 'text', text: 'Request failed: agent_score accepts answers, consent and an optional createShare boolean only; agent_score_questions accepts no arguments. Nothing was sent.'}]});
         // A reader failure that names the problem and quotes nothing is passed on, so a person can act on it.
         if (READER_MESSAGES.has(error?.message)) return respond({ isError: true, content: [{ type: 'text', text: `Request failed: ${error.message}` }] });
@@ -664,5 +673,5 @@ function startServer(reader = createReader()) {
   return input;
 }
 
-module.exports = { createReader, handleRpc, startServer, TOOLS, resolveScoreOrigin, parseScorePayload };
+module.exports = { createReader, handleRpc, startServer, TOOLS, resolveScoreOrigin, parseScorePayload, validateEntry };
 if (require.main === module) startServer();

@@ -1,23 +1,21 @@
 ---
 name: agentguard-verify
-description: Verify the AgentGuard signed chain on any tier and, with a valid paid license, export a content-free receipt bundle to an operator-authorized location for a records custodian.
+description: Verify the AgentGuard signed chain and export a content-free receipt bundle to an operator-authorized location for a records custodian, free on every tier.
 ---
 
 # AgentGuard verify
 
-Prefer the read-only MCP tools. For `get_status` and `export_receipts`,
-include the known host session ID on every call, including each export page.
-Claude Code supplies `${CLAUDE_SESSION_ID}` in this skill; Codex may supply
-`CODEX_THREAD_ID`. Do not use another session's entitlement or invent an ID.
+Prefer the read-only MCP tools. For `get_status`, include the known host
+session ID. Claude Code supplies `${CLAUDE_SESSION_ID}` in this skill; Codex
+may supply `CODEX_THREAD_ID`. Do not invent an ID.
 
 1. Call the optional AgentGuard MCP server's `verify_chain` tool with `{}`.
    Report signature and chain failures exactly; never repair or truncate a
-   ledger to produce a passing verification. Verification remains free.
-2. For a requested export, use `get_status` to check paid eligibility. A valid
-   Solo, Startup or Growth license, including Pro variants, permits export.
-   If unavailable, report `license_required` or `seat_limit` as returned and
-   keep the verification result. Do not reconstruct an export through
-   `list_decisions` or direct ledger reads to bypass the export gate.
+   ledger to produce a passing verification. Verification is free.
+2. Export is free on every plan, with or without a license, whatever the seat
+   state; no license check is needed. A chain that does not verify is never
+   exported: report the verification failure instead. Do not reconstruct an
+   export through `list_decisions` or direct ledger reads.
 3. Call `export_receipts` starting at `fromSequence: 0`. Its read-only response
    is a JSON page with format `agentguard-signed-receipts-v1`, `publicKeyHex`,
    `verified`, `complete`, `entries`, `nextSequence`, `totalEntries`, and
@@ -36,10 +34,10 @@ Claude Code supplies `${CLAUDE_SESSION_ID}` in this skill; Codex may supply
 
 ## Local helper when MCP is disabled
 
-Choose the current host's command. Verification stays free. For an authorized
-paid export, append `export RECEIPTS_FILE`, replacing `RECEIPTS_FILE` with the
-operator's destination. The helper checks that session's local license state
-and writes the signed bundle only when eligible. Neither verification path
+Choose the current host's command. Verification and export are free. For an
+authorized export, append `export RECEIPTS_FILE`, replacing `RECEIPTS_FILE`
+with the operator's destination. The helper writes the signed bundle only
+when the chain verifies, and never over an existing file. Neither path
 refreshes the license over the network.
 
 ### Codex verification
@@ -48,8 +46,8 @@ refreshes the license over the network.
 PLUGIN_ROOT="${PLUGIN_ROOT}" PLUGIN_DATA="${PLUGIN_DATA}" node "${PLUGIN_ROOT}/runtime/verify.cjs"
 ```
 
-Preserve `CODEX_THREAD_ID` when available. If it is unavailable, obtain the
-current session ID before exporting and pass it as that environment variable.
+Export needs no session ID: run the command as it is, with or without
+`CODEX_THREAD_ID`.
 
 ### Claude Code verification
 
@@ -60,7 +58,8 @@ CLAUDE_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT}" CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_D
 Claude Code substitutes those exact placeholders when loading this skill.
 Bash does not inherit the plugin variables; retain the explicit assignments.
 Do not run either host's command with empty or unresolved paths. Identify the
-installed plugin root, data directory and current session before an export.
+installed plugin root and data directory before an export; export needs no
+session.
 
 The bundle can be checked independently with the published Spend SDK's
 `verifyChain`. A valid signature proves the records match the retained key;

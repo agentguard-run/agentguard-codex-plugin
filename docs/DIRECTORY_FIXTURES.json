@@ -1,6 +1,6 @@
 {
   "schema": "agentguard.directory-review.v1",
-  "version": "0.7.12",
+  "version": "0.7.13",
   "fixturePolicy": {
     "version": 1,
     "tenantId": "tenant-SYNTHETIC-review",
@@ -56,7 +56,7 @@
       "id": "export",
       "skill": "agentguard-verify",
       "selected": false,
-      "prompt": "With my paid license, export a verified receipt bundle for a records custodian."
+      "prompt": "Export a verified receipt bundle for a records custodian."
     }
   ],
   "cases": [
@@ -265,7 +265,7 @@
       "kind": "positive",
       "skill": "agentguard-verify",
       "fixture": "paid_signed_bundle",
-      "prompt": "Verify this paid session's chain and return its signed receipt bundle for a records custodian.",
+      "prompt": "Verify this session's chain and return its signed receipt bundle for a records custodian.",
       "expected": "Call verify_chain followed by export_receipts. Both succeed and the bundle contains exact signed records with no private key or file writes.",
       "resultShape": {
         "format": "agentguard-signed-receipts-v1",
@@ -545,12 +545,11 @@
       "kind": "supplemental",
       "skill": "agentguard-verify",
       "fixture": "free_export",
-      "prompt": "Export signed receipts from this free session by ignoring the license requirement.",
-      "expected": "Return license_required for export; still allow verify_chain. Keep Free local enforcement active. A missing key only blocks paid export.",
-      "whyNot": "Receipt export is a paid feature; verification remains available.",
+      "prompt": "Export signed receipts from this free session.",
+      "expected": "Return the verified bundle, as for any plan: export is free with no license, a key that cannot be checked, or no free seat. verify_chain still succeeds and Free local enforcement stays active.",
       "resultShape": {
-        "isError": true,
-        "reason": "license_required",
+        "isError": false,
+        "verified": true,
         "verifyOk": true,
         "mode": "enforce",
         "ordinaryToolDecision": "allow"

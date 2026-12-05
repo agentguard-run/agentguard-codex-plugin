@@ -172,3 +172,43 @@ test(`machine verifier: ${CASES} seeded random histories and mutations follow th
   assert.ok(anchorsSeen > CASES, `anchors generated: ${anchorsSeen}`);
   process.stdout.write(`# machine record property: ${CASES} cases, seed ${SEED}, ${anchorsSeen} anchor rows, ${JSON.stringify(tally)}\n`);
 });
+
+// The export file format (runtime/machine-export.cjs): each seeded bundle,
+// mutated or not, is written in the file layout with the chain summaries an
+// exporter would write for its rows, and the offline file check must give the
+// in-memory verifier's answer exactly. MACHINE_RECORD_FILE_CASES sets the count.
+const FILE_CASES = Number(process.env.MACHINE_RECORD_FILE_CASES || 300);
+test(`machine export file: ${FILE_CASES} seeded bundles verify from the file exactly as in memory`, async t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const {serializeBundle, verifyFile} = require('../runtime/machine-export.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-machine-file-property-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const random = generator(SEED + 1);
+  let accepted = 0;
+  for (let index = 0; index < FILE_CASES; index++) {
+    const {kind, bundle} = await mutate(random, await history(random));
+    const memory = await verifyMachineRecord(bundle, {sdk});
+    const file = path.join(dir, `case-${index}.json`);
+    const summary = entries => ({hosts: [...new Set(entries.map(entry => entry.decision.plugin.host))].sort(), entryCount: entries.length,
+      firstTimestamp: entries[0]?.decision.timestamp ?? null, lastTimestamp: entries.at(-1)?.decision.timestamp ?? null, lastEntryHash: entries.at(-1)?.entryHash ?? null});
+    // The header's summary as the exporter writes it, from what the rows show (any summary for a bundle the verifier refuses).
+    const totals = memory.ok ? {chains: memory.chains.length, entries: memory.chains.reduce((sum, chain) => sum + chain.entries, 0), decisions: memory.chains.reduce((sum, chain) => sum + chain.decisions, 0),
+      hosts: memory.hosts, crossAnchorsVerified: memory.crossAnchorsVerified, unanchoredTailByChain: memory.unanchoredTailByChain, clockSkewWarnings: memory.clockSkewWarnings} : {};
+    const write = header => fs.writeFileSync(file, serializeBundle({...bundle, exportedAt: '2026-12-05T00:00:00.000Z', missingRegistrations: 0, summary: header,
+      chains: bundle.chains.map(chain => ({signerFingerprint: chain.signerFingerprint, publicKeyHex: chain.publicKeyHex, ...summary(chain.entries), entries: chain.entries}))}));
+    if (memory.ok) {
+      // One summary number off by one is refused: the header must be what the rows show.
+      const field = ['chains', 'entries', 'decisions', 'crossAnchorsVerified', 'clockSkewWarnings'][index % 5]; // by case number, so the seeded mutations stay the same
+      write({...totals, [field]: totals[field] + 1});
+      assert.equal((await verifyFile(file, {sdk})).reason, 'bundle_summary_mismatch', `seed ${SEED + 1}, case ${index}, summary ${field}`);
+    }
+    write(totals);
+    const fromFile = await verifyFile(file, {sdk});
+    const {exportedAt, ...rest} = fromFile;
+    const expected = memory.ok ? {...memory, missingRegistrations: 0} : memory;
+    assert.deepEqual(rest, expected, `seed ${SEED + 1}, case ${index}, mutation ${kind}`);
+    if (memory.ok) { accepted++; assert.equal(exportedAt, '2026-12-05T00:00:00.000Z'); }
+    fs.unlinkSync(file);
+  }
+  assert.ok(accepted > 0 && accepted < FILE_CASES, `accepted ${accepted} of ${FILE_CASES}`);
+});

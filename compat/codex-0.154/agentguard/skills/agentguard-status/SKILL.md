@@ -32,8 +32,9 @@ is an earlier observation; preserve that qualification. Report
 that field while the count and its response time remain unchanged. Report
 `seatHeartbeatError` as a reason code when present. Do not show the
 license key. Unknown seats or expiry must stay unknown; do not infer them from
-ledger activity. Free enforces the local policy on one machine without a key. Solo adds up to
-three machines with personal policy sync, dashboard and export; Team adds org policy and ten seats. A
+ledger activity. Free enforces the local policy on each computer by itself, without a key or account
+(nothing links your computers), and export is free on every plan. Solo adds personal policy sync to up to
+three machines and the dashboard; Team adds org policy and ten seats. A
 key does not override a policy set to shadow.
 
 Team counts one seat per person. When the person entered their roster member

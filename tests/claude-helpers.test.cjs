@@ -147,16 +147,16 @@ test('rendered Claude activation and verification commands preserve the session,
   assert.equal((await sdk.verifyChain(bundle.entries, publicKey)).ok, true);
   assert.equal(JSON.stringify(bundle).includes(LICENSE_KEY), false);
 
-  // A different session's known seat denial must not inherit the latest
-  // decision's paid entitlement just because both sessions share a data root.
+  // Export is free: a session whose seat was denied still exports the verified chain.
   const deniedId = 'synthetic-claude-seat-limit';
   fs.writeFileSync(path.join(statusDir, `${hash(deniedId)}-${hash(LICENSE_KEY)}.json`), JSON.stringify({...savedStatus,
     sessionFingerprint: hash(deniedId), paid: false, mode: 'shadow', reason: 'seat_limit'}));
   const deniedCommand = commandFor('skills/agentguard-verify/SKILL.md', 'Claude Code verification', {...f.variables, CLAUDE_SESSION_ID: deniedId});
   const denied = f.execute(deniedCommand + ' export denied-bundle.json');
-  assert.equal(denied.status, 1);
-  assert.match(denied.stderr, /seat_limit/);
-  assert.equal(fs.existsSync(path.join(f.plugin, 'denied-bundle.json')), false);
+  assert.equal(denied.status, 0, denied.stderr);
+  assert.equal(denied.stderr, '');
+  const deniedBundle = JSON.parse(fs.readFileSync(path.join(f.plugin, 'denied-bundle.json'), 'utf8'));
+  assert.equal((await sdk.verifyChain(deniedBundle.entries, publicKey)).ok, true);
   const freeVerification = f.execute(deniedCommand);
   assert.equal(freeVerification.status, 0, freeVerification.stderr);
   assert.equal(JSON.parse(freeVerification.stdout).ok, true);

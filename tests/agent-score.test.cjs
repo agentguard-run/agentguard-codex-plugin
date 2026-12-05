@@ -278,7 +278,7 @@ test('the tool list, annotations, schema and JSON-RPC surface describe the score
   assert.equal(Object.hasOwn(score.inputSchema.properties, 'email'), false);
   const listed = await handleRpc({jsonrpc: '2.0', id: 1, method: 'tools/list'}, f.reader);
   // Named, not counted: a new tool must be added here on purpose. agent_score stays the only hosted one.
-  assert.deepEqual(listed.result.tools.map(tool => tool.name), ['get_status', 'list_decisions', 'verify_chain', 'verify_machine_record', 'export_receipts', 'get_work_receipt', 'agent_score_questions', 'agent_score']);
+  assert.deepEqual(listed.result.tools.map(tool => tool.name), ['get_status', 'list_decisions', 'verify_chain', 'verify_machine_record', 'export_machine_record', 'export_receipts', 'get_work_receipt', 'agent_score_questions', 'agent_score']);
   assert.deepEqual(listed.result.tools.filter(tool => tool.annotations.openWorldHint).map(tool => tool.name), ['agent_score']);
   const scored = await f.rpc({answers: GOOD, consent: true, createShare: true});
   assert.equal(scored.result.structuredContent.score, 75);

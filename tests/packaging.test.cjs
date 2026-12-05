@@ -144,3 +144,22 @@ test('legacy MCP resolves the same hook data directory without an implicit home 
   const legacyMcp = json('compat/codex-0.154/agentguard/.mcp.json');
   assert.deepEqual(legacyMcp.mcpServers.agentguard, {command: 'node', args: ['runtime/mcp-legacy.cjs'], cwd: '.'});
 });
+
+test('plugin and Burn licenses carry the exact free use, verification, dependency and commercial terms, and leave Spend on its own terms', () => {
+  // The grant block word for word; everything around it is unchanged.
+  const GRANT = "This software is licensed by Dunecrest Ventures Inc. (\"Licensor\") on the\nfollowing terms:\n\n  (a) Free Use. You may install and run this software without fee, at any\n      call volume, including for production and commercial work and work\n      you do for your clients, on computers or cloud environments you own,\n      lease or control, if you are (i) an individual using it\n      independently, and not as an employee or contractor of an\n      organization that exceeds the limit in (ii), or (ii) an organization\n      in which no more than ten (10) people use it. A person uses this\n      software if they run it or direct agents it governs, whether as an\n      employee or a contractor, and whether the agents run attended or\n      unattended. An organization includes its affiliates under common\n      control.\n\n  (b) Verifying a Record. Anyone who receives a record exported by this\n      software may install and run this software solely to verify that\n      record, without fee. Doing only that does not count toward the limit\n      in (a) or (d).\n\n";
+  const COMMERCIAL = "\n  (d) Commercial License Required. Use by more than ten (10) people in one\n      organization, operating this software for the benefit of third\n      parties as a service, redistribution, sublicensing, public hosting,\n      and republication each require a commercial license agreement with\n      Licensor. A paid AgentGuard plan that covers every person who uses\n      this software in your organization is such an agreement for use by\n      more than ten (10) people in your organization.\n\nCommercial-license inquiries: invest@agentguard.run\n\n2. NO PATENT LICENSE GRANTED.";
+  const DEPENDENCIES = {plugin: "  (c) Dependencies. The grants in (a) and (b), and a paid plan under (d),\n      extend to the copies of @agentguard-run/burn and @agentguard-run/spend\n      that this package installs as its dependencies, when they are used\n      through this package. Any other use of those packages is governed by\n      their own licenses.\n", burn: "  (c) Dependencies. The grants in (a) and (b), and a paid plan under (d),\n      extend to the copy of @agentguard-run/spend that this package\n      installs as its dependency, when it is used through this package.\n      Any other use of that package is governed by its own license.\n"};
+  const plugin = read('LICENSE');
+  // Burn's LICENSE sits beside the plugin in the monorepo; a synced standalone checkout has only the plugin.
+  const burnFile = path.join(root, '..', 'agentguard-burn', 'LICENSE');
+  const burn = fs.existsSync(burnFile) ? fs.readFileSync(burnFile, 'utf8') : null;
+  for (const [name, text] of [['plugin', plugin], ['burn', burn]].filter(([, text]) => text)) {
+    assert.ok(text.includes(GRANT + DEPENDENCIES[name] + COMMERCIAL), name + ' license grant block');
+    assert.equal(text.split('This software is licensed by').length, 2, name + ' has one grant block');
+    assert.doesNotMatch(text, /enforcement calls|Free Production Threshold/);
+  }
+  assert.equal(read('compat/codex-0.154/agentguard/LICENSE'), plugin);
+  assert.doesNotMatch(read('README.md'), /same as the Spend package/);
+  assert.match(read('README.md'), /Anyone who receives an exported record may run the plugin to verify it, without fee/);
+});

@@ -291,7 +291,7 @@ test('supplemental S3: free sessions can verify the signed decision chain', asyn
   assert.match(result.lastEntryHash, /^[a-f0-9]{64}$/);
 });
 
-test('P5: paid export returns the exact verified bundle without writes, private keys or network', async t => {
+test('P5: export returns the exact verified bundle without writes, private keys or network', async t => {
   const f = await setup(t, {fixtureData: review('P5')});
   await f.signedPair();
   const before = safeSnapshot(f.data);
@@ -315,15 +315,32 @@ test('P2: an ethical-wall denial remains signed and does not rewrite the policy'
   assert.equal(fs.readFileSync(path.join(f.data, 'policy.json'), 'utf8'), before);
 });
 
-test('supplemental S4: free export is refused while verification and local enforcement remain available', async t => {
+test('supplemental S4: export is free: with no license, a key that cannot be checked or no free seat, the verified bundle is returned', async t => {
   const f = await setup(t, {paid: false, patch: {ethicalWall: ['^mcp__synthetic_docs__save_document$']}});
   assert.equal(await f.gate(f.meta(WRITE)), 'deny');
-  const result = await f.rpc('export_receipts', {sessionId: SESSION});
-  assert.equal(result.result.isError, true);
-  assert.match(result.result.content[0].text, /^license_required:/);
   assert.equal((await f.reader.call('verify_chain')).ok, true);
   assert.equal((await f.reader.call('get_status', {sessionId: SESSION})).license.mode, 'enforce');
   assert.equal(f.rows()[0].decision.plugin.reasonCode, 'ethical_wall');
+  const exportsAll = async label => {
+    const before = safeSnapshot(f.data);
+    const response = (await f.rpc('export_receipts', {sessionId: SESSION})).result;
+    assert.equal(response.isError, undefined, `${label}: ${response.content[0].text}`);
+    assert.equal(response.structuredContent.verified, true, label);
+    assert.equal(response.structuredContent.complete, true, label);
+    assert.deepEqual(response.structuredContent.entries, f.rows(), label);
+    assert.deepEqual(safeSnapshot(f.data), before, `${label}: export writes nothing`);
+  };
+  await exportsAll('no license');
+  // A key the reader cannot check (offline, nothing cached): a failed license.
+  const unchecked = {...f.policy, licenseKey: 'ag_SYNTHETIC_unchecked_key'};
+  fs.writeFileSync(path.join(f.data, 'policy.json'), JSON.stringify(unchecked));
+  await exportsAll('failed license');
+  // A paid key whose session found no free seat.
+  const file = licenseStatusPath({data: f.data, sessionId: SESSION, policy: unchecked});
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  const now = new Date().toISOString();
+  fs.writeFileSync(file, JSON.stringify({schema: 'agentguard.plugin.license.v1', sessionFingerprint: crypto.createHash('sha256').update(SESSION).digest('hex'), keyFingerprint: crypto.createHash('sha256').update(unchecked.licenseKey).digest('hex'), paid: false, mode: 'shadow', reason: 'seat_limit', tier: 'solo', seatsUsed: 3, seatLimit: 3, seatStorage: 'kv', seatsVerified: true, seatRefreshedAt: now, expiresAt: new Date(Date.now() + 86400000).toISOString(), refreshedAt: now, source: 'fixture'}));
+  await exportsAll('seat_limit');
 });
 
 test('supplemental S5: actor tampering fails verification and export without rewriting the altered record', async t => {
@@ -338,11 +355,11 @@ test('supplemental S5: actor tampering fails verification and export without rew
   assert.deepEqual(safeSnapshot(f.data), before);
 });
 
-test('all eight MCP annotations match their behavior and reject open-ended targets', async t => {
+test('all nine MCP annotations match their behavior and reject open-ended targets', async t => {
   const f = await setup(t);
   await f.signedPair();
   const before = safeSnapshot(f.data);
-  assert.deepEqual(TOOLS.map(tool => tool.name), ['get_status', 'list_decisions', 'verify_chain', 'verify_machine_record', 'export_receipts', 'get_work_receipt', 'agent_score_questions', 'agent_score']);
+  assert.deepEqual(TOOLS.map(tool => tool.name), ['get_status', 'list_decisions', 'verify_chain', 'verify_machine_record', 'export_machine_record', 'export_receipts', 'get_work_receipt', 'agent_score_questions', 'agent_score']);
   for (const tool of TOOLS) {
     assert.deepEqual(tool.annotations, tool.name === 'agent_score' ? {readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true} : {readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false});
     // agent_score without consent refuses offline; that is the bounded call for this loop.

@@ -45,20 +45,23 @@ test('SessionStart acknowledges without waiting for a network resolver and persi
   for (let n=0; n<100 && !fs.existsSync(filename); n++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(JSON.parse(fs.readFileSync(filename)).reason, null);
 });
-test('free verification succeeds while both CLI export spellings refuse to create a file', async t => {
+test('with no license, verification and both CLI export spellings write a verified private bundle', async t => {
   const data = fixture(t); const reader = createReader({dataDir: data});
   assert.equal((await reader.call('verify_chain')).ok, true);
   const status = await reader.call('get_status');
   assert.equal(status.license.mode, 'shadow'); assert.equal(status.license.reason, 'status_unavailable');
   for (const flag of ['export', '--export']) {
-    const output = path.join(data, flag.replace(/-/g, '') + '.json');
-    await assert.rejects(run([flag, output], {reader}), {code: 'license_required'});
-    assert.equal(fs.existsSync(output), false);
+    const output = path.join(data, `bundle${flag}.json`);
+    assert.deepEqual(await run([flag, output], {reader}), {ok: true, entries: 0, exported: output});
+    assert.equal(fs.statSync(output).mode & 0o777, 0o600);
+    const bundle = JSON.parse(fs.readFileSync(output, 'utf8'));
+    assert.deepEqual([bundle.format, bundle.verified, bundle.complete, bundle.totalEntries], ['agentguard-signed-receipts-v1', true, true, 0]);
   }
   const response = await handleRpc({jsonrpc: '2.0', id: 1, method: 'tools/call', params: {name: 'export_receipts'}}, reader);
-  assert.match(response.result.content[0].text, /license_required/);
+  assert.equal(response.result.isError, undefined);
+  assert.equal(response.result.structuredContent.verified, true);
 });
-test('paid CLI export writes a verified private bundle without placing the key in it', async t => {
+test('with a paid key, CLI export writes a verified private bundle without placing the key in it', async t => {
   const data = fixture(t); const key = 'ag_synthetic_export_key';
   await activate(key, {data, sessionId: 'local', postJson: async url => url.endsWith('/validate') ? paid : {ok:true, activeSeats:1, maxActiveSeats:1}});
   const output = path.join(data, 'bundle.json');

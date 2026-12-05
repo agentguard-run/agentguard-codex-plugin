@@ -1,8 +1,8 @@
 # AgentGuard for Claude Code, Codex and the ChatGPT desktop app
 
-![AgentGuard: your agents, stopped at the limit. A local plugin that checks every agent action against your policy, asks before runaway sub-agents start, and keeps a signed, content-free record on your machine. Free on one machine.](assets/social-card.png)
+![AgentGuard: your agents, stopped at the limit. A local plugin that checks every agent action against your policy, asks before runaway sub-agents start, and keeps a signed, content-free record on your machine. Free, with no account, on each computer.](assets/social-card.png)
 
-When a Claude Code session passes 15 sub-agents in 15 active minutes, 40 in 120 active minutes, or 5 billion tokens, AgentGuard makes the next launch wait for your yes (in Codex, it is refused until you allow it). To see where a session's tokens went, run `npx agentguard-burn why`. AgentGuard runs on your machine and is free on one machine.
+When a Claude Code session passes 15 sub-agents in 15 active minutes, 40 in 120 active minutes, or 5 billion tokens, AgentGuard makes the next launch wait for your yes (in Codex, it is refused until you allow it). To see where a session's tokens went, run `npx agentguard-burn why`. AgentGuard runs on your machine and is free, with no account, on each computer by itself.
 
 [Watch the AgentGuard Burn clip](https://agentguard.run/burn).
 
@@ -203,20 +203,24 @@ metadata, so the firm controls access to the policy, signing key, and records.
 
 ### Free and paid features
 
-Free is $0 for one machine, with no account or license key: full Enforce,
-local signed receipts and Burn. It has no dashboard, receipts export or org
-policy. The local policy selects the mode, default enforce. Shadow is a
-fallback after a failure, or an explicit policy choice, not a plan.
+Free is $0 with no account or license key, for individuals and for
+organizations of up to ten people, on each computer by itself
+(nothing links your computers): full Enforce, local signed receipts, export
+and Burn. It has no policy sync,
+dashboard or org policy. Export and verification are free on every plan,
+with or without a license. The local policy selects the mode, default
+enforce. Shadow is a fallback after a failure, or an explicit policy choice,
+not a plan.
 
-Solo is $19 per month or $190 per year. Its license key adds up to three
-machines with personal policy sync, the dashboard, receipts export and email support. A fourth active
-machine selects shadow with `seat_limit`. Multiple sessions on one Solo
-machine share its allowance.
+Solo is $96 a year (shown as $8 a month, billed yearly only). Its license key
+adds up to three machines with personal policy sync, the dashboard and email
+support. A fourth active machine selects shadow with `seat_limit`. Multiple
+sessions on one Solo machine share its allowance.
 
-Team starts at three seats, at $19.90 per seat per month or $199 per seat per year.
-Ten seats remain $199 per month or $1,990 per year: one org policy every
-seat runs, seats you add and revoke, one invoice. Team keeps its card trial
-and is the only trial. Existing Growth and Pro keys remain supported.
+Team starts at three seats, at $19.90 per seat per month or $199 per seat per
+year, up to 100 seats: one org policy every seat runs, seats you add and
+revoke, one invoice. Team keeps its card trial and is the only trial.
+Existing Growth and Pro keys remain supported.
 
 Team counts one seat per person. The owner reads each person's member ID in
 the dashboard's Members panel and hands it over; the person enters it once
@@ -281,8 +285,9 @@ the latest heartbeat attempt. For a Team heartbeat that carried a member ID,
 `unknown`) and `memberMachines` say what the seat was counted as; the member
 ID itself is never shown. `teamCaps` reports the shared allowance the worker
 has cached per kind, whether a cap is reached and until when, and whether the
-plugin is failing open on it. Signature verification stays free. Paid users
-can ask `agentguard-verify` for an export, call `export_receipts`, or run
+plugin is failing open on it. Signature verification and export are free on
+every plan, whatever the license state. Anyone can ask `agentguard-verify` for
+an export, call `export_receipts`, or run
 the host-specific local helper command in
 [agentguard-verify](skills/agentguard-verify/SKILL.md) to write the signed bundle
 locally. Set the destination to a path the operator authorized.
@@ -854,7 +859,8 @@ The optional local MCP server exposes only:
 - `verify_chain`: verify chain hashes and signatures on every tier.
   The readers go through the ledger one row at a time, so its size does not stop them (through 0.7.0 they stopped above 64 MB or 100,000 rows). Listing and status take about a second per 100,000 rows. The band and pane do not pass over the ledger at all: they read the newest rows from the end of the file, which takes the same tenth of a second for any size. Checking every signature takes longer: about 80 seconds for a 120,000 row, 140 MB ledger in our own test, with about 100 MB of memory. Nothing is cached, so every check is a full one.
 - `verify_machine_record`: verify every AgentGuard host chain on this machine together, with the anchors between them. Free and read-only; see [One record across your agent hosts](#one-record-across-your-agent-hosts).
-- `export_receipts`: with a valid paid license, return a bounded JSON bundle for the caller to save.
+- `export_machine_record`: export every host chain on this machine as one verified bundle: a manifest first, then each chain's signed rows in pages tied to that manifest. Free and read-only; the manifest is refused when the record does not verify. For a large record use the file export in the same section.
+- `export_receipts`: return a bounded JSON bundle of the verified chain for the caller to save. Free on every plan, with or without a license; refused when the chain does not verify.
 - `get_work_receipt`: return a finished session's [work receipt](#work-receipts) (the latest by default) with its signature and the chain status. Offline.
 - `agent_score_questions`: return the AgentGuard Score questionnaire and `serviceOrigin`, the validated address the answers would go to, so the agent can ask the user first. Offline.
 - `agent_score`: with the user's explicit consent, send the five questionnaire answers to the AgentGuard Score service at that origin and return the score, tier, breakdown and recommendations, plus a report link only when `createShare` is true. This is the only MCP tool that makes a hosted request, and it is not read-only: a requested report link is stored by the service.
@@ -998,7 +1004,7 @@ registered external server. `Productivity` is the documented category used
 for this governance workflow; the cited packaging page provides no dedicated
 security category. Asset sizes are listed in [assets/README.md](assets/README.md).
 
-The license terms are the same as the Spend package; see [LICENSE](LICENSE).
+The plugin is free at any call volume for individuals and for organizations in which up to ten people use it, including production, commercial and client work, and that grant covers the Burn and Spend copies it installs when they are used through the plugin. Anyone who receives an exported record may run the plugin to verify it, without fee. A commercial license is needed above ten people in one organization, or to run it as a service for others, redistribute, sublicense, host publicly or republish; a paid AgentGuard plan that covers everyone who uses it in your organization counts as one. See [LICENSE](LICENSE).
 
 Say yes once to the full visual report and it opens in your browser the moment the score is ready: the score ring, the breakdown bars and every fix, at an agentguard.run address. Nothing opens unless you said yes, and `AGENTGUARD_NO_BROWSER=1` turns it off.
 
@@ -1149,6 +1155,16 @@ What it cannot prove:
 
 Nothing leaves the computer: anchors are written and read only in AgentGuard's local folders, and the check runs offline. Writing anchors is off unless `AGENTGUARD_CROSS_ANCHOR=1` is set where the host starts. The reason: a session still running a plugin version before 0.7.12 cannot read a ledger that holds an anchor row (its `verify_chain`, `get_status` and pane fail until that session is restarted). This release reads and checks the rows; a later release turns writing on for everyone. Without anchors, `verify_machine_record` still checks every ledger's signatures and links together and reports every row as not yet anchored.
 
+### Export the machine record and check it offline
+
+The whole record can be handed to a records custodian, free on every plan, in the format `verify_machine_record` checks (`agentguard-machine-record-v1`): `exportedAt`, `complete`, `omittedChains`, `missingRegistrations`, a `summary`, and each chain sorted by fingerprint with its public key, hosts, row count, first and last time, last hash and its exact signed rows from row 0. The manifest and the file export are given only when the whole record verifies and is complete; otherwise the answer is a refusal with the verification answer attached. No folder, user name or home folder is in the bundle, and the file export prints the destination as you gave it.
+
+- `export_machine_record` with no arguments verifies the whole record (every chain, every anchor) and returns the manifest (everything but the rows). Then, for each chain, call it with the chain's `signerFingerprint`, its `entryCount` and `lastEntryHash` from the manifest, `fromSequence` and `limit` (at most 200), and follow `nextSequence` until it is null. A page never returns a row at or past the manifest's `entryCount`, so rows a worker appends after the manifest are left for the next export and the manifest with its pages verifies as one bundle; a page is refused (`chain_changed_since_manifest`) when the chain no longer has the manifest's last hash at that row, and (`manifest_required`) without the two values. Each page call checks that chain's row numbers and links from row 0 and the signature of each row it returns, so the pages of a chain together check each of its rows. A page call does not check the other chains or the anchors: only the manifest call does, so a page of a good chain still answers after another chain changed; call the manifest again to know the whole record still verifies. The manifest call checks every signature, which takes as long as `verify_machine_record`.
+- For a large record, write it to a file: `node runtime/verify.cjs machine-export FILE` in the plugin folder (with the host's plugin data variables, as for `verify.cjs`). It verifies the record, then writes the rows one at a time into a new private file (mode 0600) next to FILE and links it into place only when complete: an existing FILE is never replaced, and a failed export leaves nothing. Rows a worker appends meanwhile are left for the next export.
+- `node runtime/verify.cjs machine-verify FILE` checks such a file offline, on any computer with the plugin, through the same verifier as `verify_machine_record`, reading it one row at a time. The file holds one row per line, with LF line endings, inside one JSON document; a file in any other layout, CRLF line endings included, is refused (`invalid_bundle_file`). The file must also agree with itself: every chain must state its row count, last hash, hosts and first and last time, each matching its rows (`chain_summary_mismatch`); the header's `summary` must be exactly what the rows show (`bundle_summary_mismatch`); and the record must say it is complete. What this does not prove: the header is not signed, so someone who removes a chain that no other chain anchored, and edits the summary to match, still gets a file that passes (limit 2 above). Only an anchor, or an earlier export kept elsewhere, shows that chain was there.
+
+Measured on a synthetic record of two chains of 100,000 rows each (about 100 MB of ledger per chain, one anchor every 1,000 rows), on a recent Mac: `verify_machine_record` 140 seconds and 104 MB of memory; `machine-export` 139 seconds and 137 MB, writing a 207 MB file; `machine-verify` of that file 137 seconds and 107 MB; one page of 200 rows at the end of a chain 0.4 seconds, a 206 KB answer. The rows are read one at a time and never held, but the verifier keeps each row's hash and time (about 40 bytes a row, some 4 MB per 100,000 rows), so memory grows slowly with the number of rows; the time is the signature check.
+
 ## Work receipts
 
 AI pricing is moving from paying per token to paying per result, and a deal priced on results needs a record of what an agent did that both sides can trust. At the end of each session, AgentGuard adds one row to its signed ledger, a work receipt (`session_receipt`), that sums the session up in counts. It is signed and hash-chained like every other row, so changing or removing it breaks verification.
@@ -1193,7 +1209,7 @@ To check one:
 
 - `get_work_receipt` returns a session's receipt (pass `sessionId`, or nothing for the latest) with its row's signature, whether that signature is valid, and whether the whole chain verifies against the public key in the plugin's data folder.
 - `verify_chain`, the v key in the `/agentguard` pane, or `node runtime/verify.cjs` in the plugin folder checks every signature and hash link, receipts included. Changing one count in a receipt makes its signature and the chain fail.
-- `list_decisions` lists receipts as `session_receipt` rows with their counts, and `export_receipts` (paid) exports them with the rest of the chain. `get_status` does not count them as decisions.
+- `list_decisions` lists receipts as `session_receipt` rows with their counts, and `export_receipts` (free) exports them with the rest of the chain. `get_status` does not count them as decisions.
 - In Claude Code, the `/agentguard` pane shows the last finished session's receipt, for example "Work receipt, last finished session (17:05): 2.3K tokens · 1 sub-agent · 2 decisions · signed #6".
 
 Codex 0.160.0 `exec` suppressed both SessionStart output and the tested SessionEnd

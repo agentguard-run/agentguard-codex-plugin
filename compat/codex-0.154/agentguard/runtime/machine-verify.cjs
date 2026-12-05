@@ -28,7 +28,10 @@ const SCHEMA_VERSION = 1;
 const HEX16 = /^[a-f0-9]{16}$/, HEX64 = /^[a-f0-9]{64}$/;
 const HOST = /^[a-z][a-z0-9-]{0,63}$/;
 // Rows that are about the record, never decisions (get_status uses the same set).
-const NOT_DECISION_EVENTS = new Set(['integrity', RECEIPT_EVENT, 'benchmark_consent', crossAnchor.EVENT]);
+// chain_retired is read ahead of being written: a later release may sign it on
+// a chain that hands over to another; for now it is only a control row.
+const CHAIN_RETIRED_EVENT = 'chain_retired';
+const NOT_DECISION_EVENTS = new Set(['integrity', RECEIPT_EVENT, 'benchmark_consent', crossAnchor.EVENT, CHAIN_RETIRED_EVENT]);
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const countsAsDecision = decision => !['outcome', 'settlement'].includes(decision?.entryType) && !NOT_DECISION_EVENTS.has(decision?.plugin?.event);
 
@@ -112,7 +115,7 @@ async function eachRow(chain, visit) {
 // Step 2 for one chain. Resolves {ok: true, index, anchorRows, hosts, ...} or a failure.
 async function verifyOneChain(chain, sdk) {
   const key = Buffer.from(chain.publicKeyHex, 'hex'), index = new ChainIndex(), anchorRows = [], hosts = new Map();
-  let previous = sdk.GENESIS_PREVIOUS_HASH, failedAtSequence = null, decisions = 0, lastEntryHash = null;
+  let previous = sdk.GENESIS_PREVIOUS_HASH, failedAtSequence = null, decisions = 0, lastEntryHash = null, firstTimestamp = null, lastTimestamp = null;
   await eachRow(chain, async entry => {
     if (failedAtSequence !== null) return;
     const at = index.count;
@@ -125,6 +128,9 @@ async function verifyOneChain(chain, sdk) {
     const time = typeof decision.timestamp === 'string' ? Date.parse(decision.timestamp) : NaN;
     index.push(entry.entryHash, time);
     previous = lastEntryHash = entry.entryHash;
+    const stamp = typeof decision.timestamp === 'string' ? decision.timestamp : null;
+    if (at === 0) firstTimestamp = stamp;
+    lastTimestamp = stamp;
     const host = typeof meta.host === 'string' && HOST.test(meta.host) ? meta.host : 'unknown';
     const tally = hosts.get(host) ?? {rows: 0, decisions: 0};
     tally.rows++;
@@ -136,7 +142,7 @@ async function verifyOneChain(chain, sdk) {
   if ((chain.entryCount !== undefined && chain.entryCount !== index.count) || (chain.lastEntryHash !== undefined && chain.lastEntryHash !== lastEntryHash)) {
     return {ok: false, reason: 'chain_summary_mismatch', signerFingerprint: chain.signerFingerprint};
   }
-  return {ok: true, index, anchorRows, hosts, decisions};
+  return {ok: true, index, anchorRows, hosts, decisions, lastEntryHash, firstTimestamp, lastTimestamp};
 }
 
 async function verifyMachineRecord(bundle, {sdk, timeline = false} = {}) {
@@ -236,7 +242,8 @@ async function verifyChains(ordered, chains, sdk, timeline) {
     unanchoredTailByChain[chain.signerFingerprint] = unanchoredTail;
     for (const [host, tally] of facts.hosts) hosts[host] = (hosts[host] ?? 0) + tally.decisions;
     chainReports.push({signerFingerprint: chain.signerFingerprint, hosts: [...facts.hosts.keys()].sort(), entries: facts.index.count, decisions: facts.decisions,
-      crossAnchorRows: facts.anchorRows.length, highestAnchoredByPeers: highest ?? null, unanchoredTail});
+      crossAnchorRows: facts.anchorRows.length, highestAnchoredByPeers: highest ?? null, unanchoredTail,
+      lastEntryHash: facts.lastEntryHash, firstTimestamp: facts.firstTimestamp, lastTimestamp: facts.lastTimestamp});
   }
   const report = {ok: true, chains: chainReports, hosts, crossAnchorsVerified, unanchoredTailByChain, clockSkewWarnings};
   if (timeline) report.timeline = mergeTimeline(ordered, verified, edges);
@@ -300,4 +307,4 @@ function loadLocalMachineRecord({home, ownData = null} = {}) {
   return {format: FORMAT, schemaVersion: SCHEMA_VERSION, complete: omittedChains.length === 0, omittedChains, missingRegistrations, chains};
 }
 
-module.exports = {FORMAT, SCHEMA_VERSION, NOT_DECISION_EVENTS, countsAsDecision, causalOrder, verifyMachineRecord, loadLocalMachineRecord};
+module.exports = {FORMAT, SCHEMA_VERSION, CHAIN_RETIRED_EVENT, NOT_DECISION_EVENTS, countsAsDecision, causalOrder, verifyMachineRecord, loadLocalMachineRecord};

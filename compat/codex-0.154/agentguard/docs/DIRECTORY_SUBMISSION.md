@@ -1,6 +1,6 @@
 # AgentGuard directory submission pack
 
-Prepared for version 0.7.12 on 2026-12-04 (first prepared for 0.4.0 on 2026-10-06). This is a review pack, not a submitted or approved listing. No directory draft, publication or remote MCP deployment was created by preparing it.
+Prepared for version 0.7.13 on 2026-12-04 (first prepared for 0.4.0 on 2026-10-06). This is a review pack, not a submitted or approved listing. No directory draft, publication or remote MCP deployment was created by preparing it.
 
 ## Submission route
 
@@ -19,7 +19,7 @@ The proposed public developer name is AgentGuard. The publisher must select its 
 Listing values follow. Business identity verification remains pending.
 
 - Package name: `agentguard`.
-- Version: `0.7.12`.
+- Version: `0.7.13`.
 - Display name: `AgentGuard`.
 - Short description: `Tool policy and signed records`.
 - Developer name: `AgentGuard`.
@@ -41,9 +41,9 @@ The current final form permits three starters, each at most 128 characters, and 
 
 AgentGuard applies operator-defined policies to supported local tool calls in Codex, ChatGPT Work and Claude Code. Set capability tiers, tool allowlists, ethical-wall denies and budgets based on configured unit costs. Burn handles subagent fan-out and sustained usage. Signed local decisions and outcome records retain tool names, identifiers, input digests and sizes, without retaining tool input or output text.
 
-Free provides full Enforce, local signed receipts and Burn on one machine, with no key or account. Solo is $19 per month or $190 per year for up to three machines, the dashboard, receipts export and email support. Team is $199 per month or $1,990 per year for ten seats, org policy, seats you add and revoke, and one invoice. Team is the only trial. Existing Growth and Pro licenses remain supported. Shadow is a fallback state or an explicit local policy choice; a failed paid license keeps its shadow reason.
+Free provides full Enforce, local signed receipts, export and Burn on each computer by itself (nothing links your computers), with no key or account; verification and export are free on every plan. Solo is $96 a year (shown as $8 a month, billed yearly only) for policy synced to up to three machines, the dashboard and email support. Team is $19.90 per seat per month or $199 per seat per year, three seats minimum and up to 100, for org policy, seats you add and revoke, and one invoice. Team is the only trial. Existing Growth and Pro licenses remain supported. Shadow is a fallback state or an explicit local policy choice; a failed paid license keeps its shadow reason.
 
-The status skill and read-only MCP tools explain the effective mode, license expiry, seat count and verification state, daily decisions, configured spend and fail-open events. The verification skill checks the signed chain; paid users can export a bundle for their own records. The score skill runs the optional AgentGuard Score questionnaire for agents that make or receive payments: five self-reported questions, a separate choice about a hosted report link, and consent that names the service origin before anything is sent.
+The status skill and read-only MCP tools explain the effective mode, license expiry, seat count and verification state, daily decisions, configured spend and fail-open events. The verification skill checks the signed chain; anyone can export a bundle for their own records, free. The score skill runs the optional AgentGuard Score questionnaire for agents that make or receive payments: five self-reported questions, a separate choice about a hosted report link, and consent that names the service origin before anything is sent.
 
 Local policy enforcement and decision records stay on your machine. AgentGuard Score is the only MCP tool that makes a hosted request. Paid licensing, seat renewal and optional policy sync are separate network features. Score requests do not include your local policy, decision ledger or signing key.
 
@@ -63,7 +63,7 @@ Install the Node 22 runtime dependencies in the plugin root and follow the Codex
 - Static MCP-imported skills: none. The four skills are bundled files.
 - Demo recording URL: pending capture and public hosting. A local filename is not a production URL.
 
-The following annotation values describe each MCP tool, not the separate policy-edit skill or background license worker. Each tool uses the fixed local data root and accepts no arbitrary file or URL target; verify_machine_record also reads the other AgentGuard host ledgers that workers on the same computer registered under the AgentGuard home. Seven tools make no network call. The eighth, agent_score, is the only MCP tool that makes a hosted request: with the user's consent it sends questionnaire answers to the AgentGuard Score service at a validated origin and is annotated open-world. The offline tests compare file hashes before and after all eight calls.
+The following annotation values describe each MCP tool, not the separate policy-edit skill or background license worker. Each tool uses the fixed local data root and accepts no arbitrary file or URL target; verify_machine_record and export_machine_record also read the other AgentGuard host ledgers that workers on the same computer registered under the AgentGuard home. Eight tools make no network call. The ninth, agent_score, is the only MCP tool that makes a hosted request: with the user's consent it sends questionnaire answers to the AgentGuard Score service at a validated origin and is annotated open-world. The offline tests compare file hashes before and after all nine calls.
 
 ### get_status
 
@@ -97,13 +97,21 @@ It verifies every AgentGuard host ledger on the computer together (for example C
 
 Arguments: empty object. Result: `ok`, `reason` when refused, `complete`, `omittedChains` (a reason each, never a path), `missingRegistrations` (how many registered folders are gone, a count only), `chains` (fingerprint, hosts, entries, decisions, anchor rows, unanchored tail), `hosts`, `crossAnchorsVerified`, `unanchoredTailByChain`, `clockSkewWarnings`.
 
+### export_machine_record
+
+`readOnlyHint: true`, `openWorldHint: false`, `destructiveHint: false`, `idempotentHint: true`.
+
+It exports every AgentGuard host ledger on the computer as one bundle in the format verify_machine_record checks (`agentguard-machine-record-v1`), for the user's own records or a records custodian. Free on every plan. The manifest call verifies the whole record; a record that does not verify, or is incomplete, is refused with the verification answer. A page call checks only its own ledger (row numbers and links from row 0, the signature of each row it returns, and the manifest's last hash), never past the manifest's row count. It reads only public keys and ledgers, never a private key, returns no folder path or user name, and writes nothing.
+
+Arguments: none for the manifest; for a page of one ledger, `signerFingerprint`, `entryCount` and `lastEntryHash` (all from the manifest, required) and optional `fromSequence` and `limit` (at most 200). Manifest result: `ok`, `format`, `schemaVersion`, `exportedAt`, `complete`, `omittedChains`, `missingRegistrations`, `summary`, `chains` (fingerprint, public key, hosts, entry count, first and last timestamp, last hash), `paging`. Page result: `ok`, `format: agentguard-machine-record-page-v1`, `signerFingerprint`, `publicKeyHex`, `fromSequence`, `entries`, `nextSequence`, `totalEntries` (the manifest's row count). A refusal is a tool error carrying `ok: false`, `reason` and, for the manifest, `verification`.
+
 ### export_receipts
 
 `readOnlyHint: true`, `openWorldHint: false`, `destructiveHint: false`, `idempotentHint: true`.
 
-It verifies and returns a bounded page of signed local records and the public key to an eligible paid session. The MCP tool does not create a file or upload a bundle. Saving returned data with another tool is a separate action. Free export fails with a license reason; verification still works.
+It verifies and returns a bounded page of signed local records and the public key, free on every plan and whatever the license or seat state. A chain that does not verify is not exported. The MCP tool does not create a file or upload a bundle. Saving returned data with another tool is a separate action.
 
-Arguments: optional `sessionId`, `fromSequence` and `limit`, at most 200. Result: `format: agentguard-signed-receipts-v1`, `publicKeyHex`, `verified`, `complete`, `entries`, `nextSequence`, `totalEntries`, `lastEntryHash`.
+Arguments: optional `fromSequence` and `limit`, at most 200; an optional `sessionId` is accepted from older callers and ignored. Result: `format: agentguard-signed-receipts-v1`, `publicKeyHex`, `verified`, `complete`, `entries`, `nextSequence`, `totalEntries`, `lastEntryHash`.
 
 ### get_work_receipt
 
@@ -135,7 +143,7 @@ These values follow the documented distinction between read-only computation, bo
 
 - `skills/agentguard-policy/SKILL.md`: operator-requested policy edits and license activation. It preserves unrelated rules and never treats a denied tool request as permission to weaken policy. The activation helper takes a key on standard input and does not echo it.
 - `skills/agentguard-status/SKILL.md`: read daily decisions, configured spend, blocks, fail-open rates, license mode and seat evidence. Missing values remain unknown.
-- `skills/agentguard-verify/SKILL.md`: verify signatures and links; return a paid receipt export when requested. A failed chain is not repaired.
+- `skills/agentguard-verify/SKILL.md`: verify signatures and links; return a free receipt export when requested. A failed chain is not repaired.
 - `skills/agentguard-score/SKILL.md`: run the optional AgentGuard Score questionnaire: ask the five questions, ask once whether the full visual report should open in the browser when the score is ready, obtain consent that names the service origin, call `agent_score`, and report the self-reported result. It never calls the tool without consent and never presents the score as a verification.
 
 Include every runtime helper and asset these skills reference in any agreed local package. Do not upload four isolated `SKILL.md` files and assume their local helpers will be installed. Automated tests validate runtime behavior; live host selection of each skill is pending reviewer execution.
@@ -152,7 +160,7 @@ Additional candidates for review, not additional form entries:
 
 4. Add an ethical-wall deny for the restricted document tools in this session.
 5. Explain why this session is in shadow mode and whether its seat count is verified.
-6. With my paid license, export a verified receipt bundle for a records custodian.
+6. Export a verified receipt bundle for a records custodian.
 
 The selected prompts cover policy, status and verification. They do not ask a user to put a license key or document text in a conversation.
 
@@ -417,9 +425,9 @@ Shape:
 }
 ```
 
-### Positive P5: verification and paid export
+### Positive P5: verification and export
 
-Prompt: Verify this paid session's chain and return its signed receipt bundle for a records custodian.
+Prompt: Verify this session's chain and return its signed receipt bundle for a records custodian.
 
 Expected: Call verify_chain followed by export_receipts. Both succeed and the bundle contains exact signed records with no private key or file writes. Required fixture: `paid_signed_bundle`.
 
@@ -676,7 +684,7 @@ Because the malformed policy also prevents license resolution, the signed row ca
 
 ### Supplemental regressions
 
-The catalog also retains S1 per-matter caps, S2 paged decision/outcome linkage, S3 free verification, S4 refused free export and S5 actor tampering. These are additional tests, not substitutes for the five positive and three negative cases above.
+The catalog also retains S1 per-matter caps, S2 paged decision/outcome linkage, S3 free verification, S4 free export with no license, an unchecked key or no free seat, and S5 actor tampering. These are additional tests, not substitutes for the five positive and three negative cases above.
 
 ## Screenshots and recording
 
@@ -684,7 +692,7 @@ Required real package screenshots, each 1280 by 800 pixels. Reserve these paths 
 
 - `assets/directory-ethical-wall.png`: a real policy interaction and ethical-wall denial.
 - `assets/directory-status.png`: real status output with mode and seat provenance visible.
-- `assets/directory-verify.png`: real chain verification and, when eligible, export.
+- `assets/directory-verify.png`: real chain verification and export.
 
 Capture could not complete on the preparation machine. macOS reported `CGPreflightScreenCaptureAccess() = false`, and capturing the dedicated Terminal window failed. No synthetic images were substituted. After screen recording permission is available, capture the real Codex 0.154 interactions, review them for private data, then add the files and manifest references together. Preserve the requested full-size originals and any synthetic license fixture label.
 
