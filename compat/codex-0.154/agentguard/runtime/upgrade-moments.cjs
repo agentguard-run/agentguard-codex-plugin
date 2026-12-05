@@ -5,7 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const {createHash, randomUUID} = require('node:crypto');
 const TEAM_LINE = 'Using this at work? Team puts one policy on every seat. agentguard.run/pricing';
-const SOLO_LINE = 'Refused and signed on this machine. Free stays fully enforced here. Solo syncs this same policy to up to three machines, with the dashboard: $8 a month billed yearly, agentguard.run/pricing. Dismiss for good with quiet on.';
+const SOLO_LINE = 'Refused and signed on this machine. Free stays fully enforced here. Builder syncs this same policy to up to three machines, with the dashboard. Prices: agentguard.run/pricing. Dismiss for good with quiet on.';
 const SCORE_LINE = 'Free AgentGuard Score: if your agent moves money, five questions check the basics (accountable human, wallet, limits, audit trail) and tell you what to fix. Ask for the agentguard-score skill.';
 // Once per machine. Claude Code holds a launch past a limit behind its own
 // permission prompt; Codex has no prompt, so there the launch is refused until

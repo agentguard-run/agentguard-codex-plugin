@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.7.14 (2026-12-05)
+
+- Solo is now Builder: $7 a month, billed $84 a year. The weekly line after a refused action names Builder and points to agentguard.run/pricing with no figure, so a price change on the site never leaves an installed plugin showing an old price. README, the policy skill and the directory documents give the new name and price, say existing Solo keys keep working as Builder keys, and name Enterprise (custom price). No code path, license check or tier id changes: the tier is still `solo`.
+- Runs Burn `^0.7.5` and the Spend SDK `^0.22.0`, locked at 0.22.0. The Spend SDK 0.22.1 verification speed-up comes in a later release that updates the lockfile.
+
 ## 0.7.13 (2026-12-05)
 
 - License: free at any call volume for individuals and for organizations of up to ten people, and anyone may verify an exported record without fee. A commercial license (a paid plan that covers your users counts) is needed above ten people, or to run it as a service for others, redistribute, sublicense, host publicly or republish. The plugin's license covers Burn when Burn is used through the plugin; Burn's own license text with the same terms ships with Burn's next release. This replaces the 10,000 enforcement calls a month threshold.

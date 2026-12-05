@@ -90,12 +90,13 @@ effective mode, and reason. An unavailable value is unknown, not zero.
 
 Free uses the local policy, default enforce, on each computer by itself
 (nothing links your computers), without a key or account. It includes local signed receipts, receipt export and Burn; export is
-free on every plan. Add a key for Solo or Team: Solo ($96 a year, shown as $8 a
-month, billed yearly only) adds your policy synced to up to three machines, the
+free on every plan. Add a key for Builder (formerly Solo) or Team: Builder ($7 a
+month, billed $84 a year, yearly only) adds your policy synced to up to three machines, the
 dashboard and email support; Team ($19.90 per seat per month or $199 per seat
 per year) adds org policy and seats from three people. Team is the only trial,
-with a card.
-Existing Growth and Pro keys remain supported. A policy requesting shadow
+with a card. Enterprise has a custom price. Current prices: agentguard.run/pricing.
+Existing Solo keys keep working as Builder keys. Existing Growth and Pro keys
+remain supported. A policy requesting shadow
 remains shadow. A configured invalid or expired key selects shadow with
 `license_required`; an exceeded seat limit selects shadow with `seat_limit`.
 These failures retain their reasons and never gain Free enforcement. Licensing

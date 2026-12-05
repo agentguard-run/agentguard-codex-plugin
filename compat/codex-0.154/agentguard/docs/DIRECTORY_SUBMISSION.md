@@ -1,6 +1,6 @@
 # AgentGuard directory submission pack
 
-Prepared for version 0.7.13 on 2026-12-04 (first prepared for 0.4.0 on 2026-10-06). This is a review pack, not a submitted or approved listing. No directory draft, publication or remote MCP deployment was created by preparing it.
+Prepared for version 0.7.14 on 2026-12-05 (first prepared for 0.4.0 on 2026-10-06). This is a review pack, not a submitted or approved listing. No directory draft, publication or remote MCP deployment was created by preparing it.
 
 ## Submission route
 
@@ -19,7 +19,7 @@ The proposed public developer name is AgentGuard. The publisher must select its 
 Listing values follow. Business identity verification remains pending.
 
 - Package name: `agentguard`.
-- Version: `0.7.13`.
+- Version: `0.7.14`.
 - Display name: `AgentGuard`.
 - Short description: `Tool policy and signed records`.
 - Developer name: `AgentGuard`.
@@ -41,7 +41,7 @@ The current final form permits three starters, each at most 128 characters, and 
 
 AgentGuard applies operator-defined policies to supported local tool calls in Codex, ChatGPT Work and Claude Code. Set capability tiers, tool allowlists, ethical-wall denies and budgets based on configured unit costs. Burn handles subagent fan-out and sustained usage. Signed local decisions and outcome records retain tool names, identifiers, input digests and sizes, without retaining tool input or output text.
 
-Free provides full Enforce, local signed receipts, export and Burn on each computer by itself (nothing links your computers), with no key or account; verification and export are free on every plan. Solo is $96 a year (shown as $8 a month, billed yearly only) for policy synced to up to three machines, the dashboard and email support. Team is $19.90 per seat per month or $199 per seat per year, three seats minimum and up to 100, for org policy, seats you add and revoke, and one invoice. Team is the only trial. Existing Growth and Pro licenses remain supported. Shadow is a fallback state or an explicit local policy choice; a failed paid license keeps its shadow reason.
+Free provides full Enforce, local signed receipts, export and Burn on each computer by itself (nothing links your computers), with no key or account; verification and export are free on every plan. Builder (formerly Solo) is $7 a month, billed $84 a year, for policy synced to up to three machines, the dashboard and email support. Team is $19.90 per seat per month or $199 per seat per year, three seats minimum and up to 100, for org policy, seats you add and revoke, and one invoice. Team is the only trial. Enterprise has a custom price. Existing Solo licenses keep working as Builder licenses, and existing Growth and Pro licenses remain supported. Shadow is a fallback state or an explicit local policy choice; a failed paid license keeps its shadow reason.
 
 The status skill and read-only MCP tools explain the effective mode, license expiry, seat count and verification state, daily decisions, configured spend and fail-open events. The verification skill checks the signed chain; anyone can export a bundle for their own records, free. The score skill runs the optional AgentGuard Score questionnaire for agents that make or receive payments: five self-reported questions, a separate choice about a hosted report link, and consent that names the service origin before anything is sent.
 

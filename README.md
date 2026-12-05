@@ -212,15 +212,17 @@ with or without a license. The local policy selects the mode, default
 enforce. Shadow is a fallback after a failure, or an explicit policy choice,
 not a plan.
 
-Solo is $96 a year (shown as $8 a month, billed yearly only). Its license key
-adds up to three machines with personal policy sync, the dashboard and email
-support. A fourth active machine selects shadow with `seat_limit`. Multiple
-sessions on one Solo machine share its allowance.
+Builder (formerly Solo) is $7 a month, billed $84 a year (yearly only). Its
+license key adds up to three machines with personal policy sync, the dashboard
+and email support. A fourth active machine selects shadow with `seat_limit`.
+Multiple sessions on one Builder machine share its allowance. Existing Solo keys
+keep working as Builder keys.
 
 Team starts at three seats, at $19.90 per seat per month or $199 per seat per
 year, up to 100 seats: one org policy every seat runs, seats you add and
 revoke, one invoice. Team keeps its card trial and is the only trial.
-Existing Growth and Pro keys remain supported.
+Enterprise has a custom price. Existing Growth and Pro keys remain supported.
+Current prices: agentguard.run/pricing.
 
 Team counts one seat per person. The owner reads each person's member ID in
 the dashboard's Members panel and hands it over; the person enters it once
