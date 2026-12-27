@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.16 (2026-12-27)
+
+- Codex: the owner commands (`node runtime/policy-cli.cjs pending`, `approve`, `clear-origin`, `show`, `preset`, `push`, and `node runtime/control.cjs stop`) run bare from the installed Codex plugin folder now find Codex's plugin data folder by themselves, using the worker's recorded path spelling when a worker has run there so the command reaches the running worker, or the existing writable Codex data folder otherwise, and say `(found from this installation)` wherever `policy-cli.cjs` names the folder. An explicit `PLUGIN_DATA` or `CLAUDE_PLUGIN_DATA` still wins, managed installs with `PLUGIN_ROOT` set keep the existing fallback folder, and Claude Code layouts never derive a Codex folder and use the Claude Code command prefix when run bare.
+- `node runtime/policy-cli.cjs pending` now ends with `Docs: https://agentguard.run/docs/codex#held-calls` on Codex, whether or not anything is held (never on Claude Code), and leaves out the "If your host uses another folder" hint when the folder was found from this installation. `show` ends with `Data folder: <folder> (found from this installation)` in that case. A record left behind by a data folder that no longer exists is not used.
+- README and status skill: the Codex install block now uses the paste-ready `cd ~/.codex/plugins/cache/agentguard/agentguard/*/ && node scripts/setup.cjs` command with a note for `CODEX_HOME` and multiple version folders, adds the `codex plugin marketplace upgrade` update steps, notes in the requests-from-other-agents section that bare owner commands in the installed Codex folder find the data folder from 0.7.16 while hold messages still carry `PLUGIN_DATA`, and `skills/agentguard-status/SKILL.md` tells you where to run `node runtime/policy-cli.cjs show`.
+- Lockfile dependencies unchanged from 0.7.15.
+
 ## 0.7.15 (2026-12-26)
 
 - Setup, hold messages and operator CLI polish:

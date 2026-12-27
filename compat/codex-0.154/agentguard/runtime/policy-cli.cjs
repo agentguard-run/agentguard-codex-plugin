@@ -4,7 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {randomUUID, createHash} = require('node:crypto');
 const {locations, hostContext, identifier, OWNER_FALLBACK, stripControl, shellQuote, ownerCommandPrefix} = require('./common.cjs');
+const {ownerDataDirectory, isClaudeCodeLayout} = require('./dependencies.cjs');
 const OTHER_FOLDER_LINE = 'If your host uses another folder, run the command shown in the hold message.';
+const CODEX_HELD_CALLS_DOCS = 'Docs: https://agentguard.run/docs/codex#held-calls';
+const FOUND_SUFFIX = ' (found from this installation)';
 const {validatePolicy} = require('./policy-schema.cjs');
 const {validateOrgPolicy, ROOT_FIELDS, SERVER_HELD_FIELDS} = require('./org-policy-contract.cjs');
 const UPSELL = 'Policy sync is part of Solo: your policy on up to three machines. agentguard.run/pricing';
@@ -73,17 +76,41 @@ function describe(state) {
   if (state.syncReason) lines.push(license.mode === 'shadow' ? 'Team policy unavailable. Enforcement is in shadow until it can be read again.' : 'Policy sync unavailable. Local policy applies.');
   return lines.join('\n');
 }
+function ownerHost(options, root, env) {
+  if (options.host) return options.host;
+  if (env.PLUGIN_DATA || env.CLAUDE_PLUGIN_DATA) {
+    return env.PLUGIN_DATA === '' && env.CLAUDE_PLUGIN_DATA ? 'claude-code' : hostContext(env).host;
+  }
+  try { if (!env.PLUGIN_ROOT && isClaudeCodeLayout(root, env)) return 'claude-code'; } catch { /* Fall through to the environment's host. */ }
+  return hostContext(env).host;
+}
 async function run(argv, options = {}) {
-  const rawData = options.data ?? locations().data, data = path.resolve(rawData), sessionId = options.sessionId ?? hostContext().sessionId ?? 'policy-cli';
+  const env = options.env ?? process.env;
+  const targetRoot = options.cliPath ? path.resolve(path.dirname(options.cliPath), '..') : path.resolve(__dirname, '..');
+  const host = ownerHost(options, targetRoot, env);
+  const chosen = options.data !== undefined && options.data !== null
+    ? {data: options.data, source: 'option'}
+    : ownerDataDirectory({root: targetRoot, env, host: options.host});
+  const rawData = chosen.data, data = path.resolve(rawData);
+  const sessionId = options.sessionId ?? identifier(host === 'claude-code' ? env.CLAUDE_SESSION_ID : env.CODEX_THREAD_ID, null) ?? 'policy-cli';
+  const found = chosen.source === 'record' || chosen.source === 'candidate';
+  // The hint stays wherever the folder was not found from this installation (the fallback, an explicit variable, a test's option).
+  const showOtherFolder = !found;
   const displayData = stripControl(data);
-  const prefix = ownerCommandPrefix({data: rawData, host: options.host, cliPath: options.cliPath, env: options.env});
+  const folderLabel = found ? `${displayData}${FOUND_SUFFIX}` : displayData;
+  const prefix = ownerCommandPrefix({data: rawData, host, cliPath: options.cliPath, env});
   const [command, ...args] = argv;
   if (command === 'quiet' && args.length === 1 && args[0] === 'on') {
-    require('./upgrade-moments.cjs').dismiss();
+    const agHome = options.env ? path.resolve(env.AGENTGUARD_HOME || path.join(env.HOME || require('node:os').homedir(), '.agentguard')) : undefined;
+    require('./upgrade-moments.cjs').dismiss(agHome);
     return 'Quiet is on. STOP upgrade lines, monthly Burn summaries and version announcements are dismissed permanently on this machine.';
   }
   const before = localPolicy(data);
-  if (command === 'show' && !args.length) return describe(require('./policy-state.cjs').policyState(data, sessionId, options));
+  if (command === 'show' && !args.length) {
+    const shown = describe(require('./policy-state.cjs').policyState(data, sessionId, options));
+    // A bare command that found the folder by itself says which one it read.
+    return found ? `${shown}\nData folder: ${folderLabel}` : shown;
+  }
   if (command === 'explain' && args.length === 1) {
     const state = require('./policy-state.cjs').policyState(data, sessionId, options);
     const builtIn = require('./guard-pack.cjs').RULES.find(rule => rule.id === (args[0] === 'page-guard' ? 'GP020' : args[0]));
@@ -128,33 +155,41 @@ async function run(argv, options = {}) {
         const marked = origin.countMarked(data);
         if (marked > 0) {
           const noun = marked === 1 ? 'marked session exists' : 'marked sessions exist';
-          return `No marked session matched that id in ${displayData} (${marked} ${noun} there). Check the id with pending, or use clear-origin all.`;
+          return `No marked session matched that id in ${folderLabel} (${marked} ${noun} there). Check the id with pending, or use clear-origin all.`;
         }
       }
-      return `No marked session to clear in ${displayData}.\n${OTHER_FOLDER_LINE}`;
+      return showOtherFolder ? `No marked session to clear in ${folderLabel}.\n${OTHER_FOLDER_LINE}` : `No marked session to clear in ${folderLabel}.`;
     };
     if (!require('./client.cjs').workerReady(locations(data)) && !options.request) {
       // No worker is running: clear the files it reads when it starts.
       let cleared = 0;
       if (id === 'all') cleared = origin.clearFiles(data);
       else if (origin.readState(data, id).tainted) { origin.writeState(data, id, {tainted: false, since: new Date().toISOString()}); cleared = 1; }
-      return cleared ? `Cleared ${cleared} marked session${cleared === 1 ? '' : 's'} in ${displayData}. Calls run as usual until another agent's message arrives.` : noneMessage();
+      return cleared ? `Cleared ${cleared} marked session${cleared === 1 ? '' : 's'} in ${folderLabel}. Calls run as usual until another agent's message arrives.` : noneMessage();
     }
     const result = await (options.request ?? require('./client.cjs').request)({control: 'origin-clear', sessionId: id}, {data, startWorker: false, timeoutMs: 4000});
     if (result.error || typeof result.cleared !== 'number') throw new Error(result.error ?? 'Clear unavailable. The mark is unchanged.');
-    return result.cleared ? `Cleared ${result.cleared} marked session${result.cleared === 1 ? '' : 's'} in ${displayData}. Calls run as usual until another agent's message arrives.` : noneMessage();
+    return result.cleared ? `Cleared ${result.cleared} marked session${result.cleared === 1 ? '' : 's'} in ${folderLabel}. Calls run as usual until another agent's message arrives.` : noneMessage();
   }
   if (command === 'approve' && args.length === 1) {
-    require('./policy-approval.cjs').approve(data, args[0], options.now);
+    try {
+      require('./policy-approval.cjs').approve(data, args[0], options.now);
+    } catch (error) {
+      if (found && displayData && typeof error?.message === 'string' && error.message.includes(`in ${displayData}`)) {
+        throw new Error(error.message.replace(`in ${displayData}`, `in ${folderLabel}`));
+      }
+      throw error;
+    }
     return 'Approved once for that exact call. Ask the agent to retry it within five minutes.';
   }
   if (command === 'pending' && !args.length) {
     const origin = require('./untrusted-origin.cjs');
     const list = require('./policy-approval.cjs').pending(data, options.now);
     const marked = origin.countMarked(data);
-    const markedLines = [`Marked sessions in ${displayData}: ${marked}.`];
+    const markedLines = [`Marked sessions in ${folderLabel}: ${marked}.`];
     if (marked > 0) markedLines.push(prefix ? `Clear all marks: ${prefix} clear-origin all` : 'In your own terminal, run policy-cli.cjs clear-origin all from this plugin\'s runtime folder with this session\'s data folder.');
-    if (!list.length) return [`No held calls in ${displayData}.`, OTHER_FOLDER_LINE, 'Held calls expire after five minutes; ask the agent to retry if yours expired.', ...markedLines].join('\n');
+    const docsLines = host === 'codex' ? [CODEX_HELD_CALLS_DOCS] : [];
+    if (!list.length) return [`No held calls in ${folderLabel}.`, ...(showOtherFolder ? [OTHER_FOLDER_LINE] : []), 'Held calls expire after five minutes; ask the agent to retry if yours expired.', ...markedLines, ...docsLines].join('\n');
     const entries = list.flatMap(item => {
       const rule = stripControl(item.ruleId ?? 'unknown') || 'unknown';
       const tool = stripControl(item.toolName ?? 'unknown') || 'unknown';
@@ -180,7 +215,7 @@ async function run(argv, options = {}) {
       }
       return out;
     });
-    return [...entries, ...markedLines].join('\n');
+    return [...entries, ...markedLines, ...docsLines].join('\n');
   }
   let after = {...before};
   if (command === 'preset' && args.length === 1) {
@@ -209,4 +244,4 @@ async function run(argv, options = {}) {
 if (require.main === module) run(process.argv.slice(2)).then(message => process.stdout.write(message + '\n')).catch(error => {
   process.stderr.write(String(error.message || 'Policy command failed.').replace(/[\r\n]+/g, ' ') + '\n'); process.exitCode = 1;
 });
-module.exports = {run, localPolicy, policyConfig, writePolicy, describe, UPSELL};
+module.exports = {run, localPolicy, policyConfig, writePolicy, describe, UPSELL, CODEX_HELD_CALLS_DOCS};

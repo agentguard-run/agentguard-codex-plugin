@@ -27,11 +27,12 @@ Claude Code installs the plugin's dependencies by itself. If AgentGuard says its
 ```sh
 codex plugin marketplace add agentguard-run/agentguard-codex-plugin
 codex plugin add agentguard@agentguard
-# In your own terminal, inside the exact installed plugin root reported by Codex (use $CODEX_HOME if set; do not use a wildcard if older versions remain):
-cd "${CODEX_HOME:-$HOME/.codex}/plugins/cache/agentguard/agentguard/<version>" && node scripts/setup.cjs
+cd ~/.codex/plugins/cache/agentguard/agentguard/*/ && node scripts/setup.cjs
 ```
 
-`scripts/setup.cjs` saves the plugin's dependencies in the Codex plugin data folder and leaves the installed plugin folder untouched, because Codex checks the installed folder's contents each time a hook runs. Then start a new Codex session, open `/hooks` and trust the AgentGuard hooks. Run `node scripts/setup.cjs` again in the new version folder after every plugin update and review `/hooks` again.
+Run the third line in your own terminal; if `CODEX_HOME` is set, use it in place of `~/.codex`, and if more than one version folder is listed there, use the newest.
+
+`scripts/setup.cjs` saves the plugin's dependencies in the Codex plugin data folder and leaves the installed plugin folder untouched, because Codex checks the installed folder's contents each time a hook runs. Then start a new Codex session, open `/hooks` and trust the AgentGuard hooks. To update, run `codex plugin marketplace upgrade` (Codex replaces the installed version folder), run the setup command again, start a new session and review `/hooks`.
 
 ## FAQ
 
@@ -308,12 +309,12 @@ In Claude Code, the two commands under
 Claude Code installs locked npm dependencies for cached marketplace plugins
 with lifecycle scripts disabled, and the plugin loads them from its own
 `node_modules`. In Codex and ChatGPT Work, open your own terminal (outside Codex), change into
-the exact installed version folder under `${CODEX_HOME:-$HOME/.codex}/plugins/cache/agentguard/agentguard/<version>` (do not use a wildcard if older versions remain) and run `node scripts/setup.cjs` to
+`~/.codex/plugins/cache/agentguard/agentguard/*/` (if `CODEX_HOME` is set, use it in place of `~/.codex`; if more than one version folder is listed there, use the newest) and run `node scripts/setup.cjs` to
 save the locked registry dependencies in the plugin's persistent data folder
 without changing the installed plugin folder. Then start a new Codex session,
-open `/hooks` and trust the AgentGuard hooks. Run `node scripts/setup.cjs`
-again in the new version folder after every plugin update and review `/hooks`
-again.
+open `/hooks` and trust the AgentGuard hooks. To update, run
+`codex plugin marketplace upgrade` (Codex replaces the installed version folder),
+run the setup command again, start a new session and review `/hooks`.
 
 The plugin depends on published `@agentguard-run/spend ^0.22.0` and
 `@agentguard-run/burn ^0.7.5`. It uses no sibling links. Burn's lockfile
@@ -1047,7 +1048,7 @@ The agent cannot lift a STOP itself. While Burn enforces, the plugin refuses an 
 
 Agent messaging networks such as Reason Network now put another agent's message into a running Claude Code or Codex session: through an MCP inbox, as a frame posted into Claude Code's own session socket (which Claude Code reports as a prompt and can use to wake an idle session), as text their own Codex hooks add to a prompt, a tool result or a stop, or as a notice appended to every tool result. The model cannot reliably tell those words from yours, and a sentence asking it to be careful is not a limit. AgentGuard keeps the limit outside the model.
 
-Once another agent's message has entered a session, AgentGuard marks the session. While it is marked, every shell, connector (MCP), web, browser and computer call waits for your yes, as well as calls that move money, deploy, delete or launch sub-agents. Each hold says what marked the session. Claude Code shows its own permission prompt. Codex has no prompt, so the call is refused and held: the hold message prints the exact `pending` command for that installation (with its data folder and full `runtime/policy-cli.cjs` path) to paste into your own terminal. Running `pending` lists each held call and prints the exact `approve` and `clear-origin` commands. An approval lasts five minutes from when you run `approve`. To decline, do nothing: the call stays refused and the held entry expires.
+Once another agent's message has entered a session, AgentGuard marks the session. While it is marked, every shell, connector (MCP), web, browser and computer call waits for your yes, as well as calls that move money, deploy, delete or launch sub-agents. Each hold says what marked the session. Claude Code shows its own permission prompt. Codex has no prompt, so the call is refused and held: the hold message prints the exact `pending` command for that installation (still carrying its data folder and full `runtime/policy-cli.cjs` path, so it works from any folder) to paste into your own terminal, and from 0.7.16 the owner commands run from the installed Codex folder find Codex's data folder by themselves. Running `pending` lists each held call and prints the exact `approve` and `clear-origin` commands. An approval lasts five minutes from when you run `approve`. To decline, do nothing: the call stays refused and the held entry expires.
 
 **What marks a session**
 

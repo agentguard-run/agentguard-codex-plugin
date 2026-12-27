@@ -2,6 +2,7 @@
 // Dependency resolution is read-only and offline. npm's postinstall provisions
 // registry packages outside the Codex cache, which the host can replace.
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
 const {createRequire} = require('node:module');
@@ -83,6 +84,115 @@ function codexCacheDataDirectory(root = pluginRoot, env = process.env) {
     return path.resolve(derived);
   } catch {
     return null;
+  }
+}
+
+function userHomeDirectory(env = process.env) {
+  const configured = process.platform === 'win32' ? (env.USERPROFILE || env.HOME) : env.HOME;
+  return configured ? path.resolve(configured) : os.homedir();
+}
+
+function fallbackDataDirectory(env = process.env) {
+  return path.resolve(path.join(userHomeDirectory(env), '.agentguard', 'codex-plugin'));
+}
+
+function agentguardHomeDirectory(env = process.env) {
+  return path.resolve(env.AGENTGUARD_HOME || path.join(userHomeDirectory(env), '.agentguard'));
+}
+
+function cacheHomeDirectory(root) {
+  const versionRoot = path.resolve(root);
+  const nameRoot = path.dirname(versionRoot);
+  const marketplaceRoot = path.dirname(nameRoot);
+  const cacheRoot = path.dirname(marketplaceRoot);
+  const pluginsRoot = path.dirname(cacheRoot);
+  if (path.basename(cacheRoot) !== 'cache' || path.basename(pluginsRoot) !== 'plugins') return null;
+  return path.dirname(pluginsRoot);
+}
+
+function isClaudeCodeLayout(root = pluginRoot, env = process.env) {
+  const resolved = path.resolve(root);
+  let real = null;
+  try { real = fs.realpathSync(resolved); } catch { real = null; }
+  const roots = real && real !== resolved ? [resolved, real] : [real ?? resolved];
+  for (const current of roots) {
+    try {
+      if (fs.existsSync(path.join(current, '.claude-plugin'))) return true;
+      const home = cacheHomeDirectory(current);
+      if (home) {
+        if (path.basename(home) === '.claude') return true;
+        if (env.CLAUDE_CONFIG_DIR && sameDirectory(home, env.CLAUDE_CONFIG_DIR)) return true;
+      }
+    } catch { /* An unreadable path is not evidence of a Claude Code layout; the Codex cache checks still apply. */ }
+  }
+  return false;
+}
+
+function ownerDataDirectory(options = {}) {
+  const opts = options ?? {};
+  const env = opts.env ?? process.env;
+  let fallback;
+  try { fallback = fallbackDataDirectory(env); }
+  catch { fallback = path.resolve(path.join(os.homedir(), '.agentguard', 'codex-plugin')); }
+  try {
+    const explicit = (typeof env.PLUGIN_DATA === 'string' && env.PLUGIN_DATA.length > 0 ? env.PLUGIN_DATA : null)
+      ?? (typeof env.CLAUDE_PLUGIN_DATA === 'string' && env.CLAUDE_PLUGIN_DATA.length > 0 ? env.CLAUDE_PLUGIN_DATA : null);
+    if (explicit) return {data: explicit, source: 'env'};
+    if (typeof env.PLUGIN_ROOT === 'string' && env.PLUGIN_ROOT.length > 0) return {data: fallback, source: 'fallback'};
+    if (opts.host && opts.host !== 'codex') return {data: fallback, source: 'fallback'};
+    const rawRoot = opts.root ?? pluginRoot;
+    if (isClaudeCodeLayout(rawRoot, env)) return {data: fallback, source: 'fallback'};
+    let realRoot;
+    try { realRoot = fs.realpathSync(path.resolve(rawRoot)); } catch { return {data: fallback, source: 'fallback'}; }
+    const candidate = codexCacheDataDirectory(realRoot, env);
+    if (!candidate) return {data: fallback, source: 'fallback'};
+    let candidateStat = null;
+    try { candidateStat = fs.statSync(candidate); } catch { candidateStat = null; }
+    // A folder that is not there is never chosen, by a record or by itself: sameDirectory() accepts equal spellings
+    // without looking, so a record left behind by a deleted folder would otherwise match.
+    if (!candidateStat || !candidateStat.isDirectory()) return {data: fallback, source: 'fallback'};
+
+    const ledgerDir = path.join(agentguardHomeDirectory(env), 'plugin-ledgers');
+    const matches = [];
+    let entries = [];
+    try { entries = fs.readdirSync(ledgerDir); } catch { entries = []; }
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      const file = path.join(ledgerDir, name);
+      let fd;
+      try {
+        // Only plain files are opened, and never in a way that can wait (a named pipe placed here must not hang the command).
+        if (!fs.lstatSync(file).isFile()) continue;
+        fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.size > 4096) continue;
+        const parsed = JSON.parse(fs.readFileSync(fd, 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.data !== 'string' || !path.isAbsolute(parsed.data)) continue;
+        if (sameDirectory(parsed.data, candidate)) {
+          matches.push({data: parsed.data, mtimeMs: stat.mtimeMs, name});
+        }
+      } catch { /* Unreadable, malformed or oversized record files are ignored. */ }
+      finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
+    }
+    if (matches.length === 1) return {data: matches[0].data, source: 'record'};
+    if (matches.length > 1) {
+      const ready = opts.ready ?? (dir => require('./client.cjs').workerReady(require('./common.cjs').locations(dir)));
+      const live = matches.filter(item => { try { return Boolean(ready(item.data)); } catch { return false; } });
+      if (live.length === 1) return {data: live[0].data, source: 'record'};
+      // Several answer: the newest among those that answer. None answers: the newest record.
+      const pool = live.length > 1 ? live : matches;
+      pool.sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+      return {data: pool[0].data, source: 'record'};
+    }
+    {
+      try {
+        fs.accessSync(candidate, fs.constants.W_OK);
+        return {data: fs.realpathSync(candidate), source: 'candidate'};
+      } catch { /* Read-only or inaccessible candidate falls back. */ }
+    }
+    return {data: fallback, source: 'fallback'};
+  } catch {
+    return {data: fallback, source: 'fallback'};
   }
 }
 
@@ -199,4 +309,4 @@ function missingDependenciesNotice(options = {}) {
   }
 }
 
-module.exports = {loadDependency, durableDataDirectory, codexCacheDataDirectory, isClaudePluginRoot, sameDirectory, shellQuote, setupCommand, dependencyInfo, validateModules, validateProvision, missingDependenciesNotice};
+module.exports = {loadDependency, durableDataDirectory, codexCacheDataDirectory, ownerDataDirectory, isClaudeCodeLayout, isClaudePluginRoot, sameDirectory, shellQuote, setupCommand, dependencyInfo, validateModules, validateProvision, missingDependenciesNotice};

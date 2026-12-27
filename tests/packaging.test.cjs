@@ -100,9 +100,9 @@ test('public README opens with install commands for each host, links the hosted 
   assert.ok(blocks.some(commands => JSON.stringify(commands) === JSON.stringify([
     'codex plugin marketplace add agentguard-run/agentguard-codex-plugin',
     'codex plugin add agentguard@agentguard',
-    'cd "${CODEX_HOME:-$HOME/.codex}/plugins/cache/agentguard/agentguard/<version>" && node scripts/setup.cjs',
+    'cd ~/.codex/plugins/cache/agentguard/agentguard/*/ && node scripts/setup.cjs',
   ])), 'the Codex install block keeps its three commands');
-  assert.match(intro, /installed plugin root reported by Codex/);
+  assert.match(intro, /if `CODEX_HOME` is set/);
   // The clip lives on the site. Claude's directory holds any non-image binary
   // for manual review, so the package ships images and text only.
   assert.match(intro, /\]\(https:\/\/agentguard\.run\/burn\)/);
@@ -164,14 +164,15 @@ test('plugin and Burn licenses carry the exact free use, verification, dependenc
   assert.match(read('README.md'), /Anyone who receives an exported record may run the plugin to verify it, without fee/);
 });
 
-test('README top Codex install and Details Install agree on own terminal, CODEX_HOME, no wildcard, /hooks and updates', () => {
+test('README top Codex install and Details Install agree on own terminal, CODEX_HOME, newest version folder, /hooks and updates', () => {
   const readme = read('README.md');
   const codexTop = readme.match(/## Install in Codex[^\n]*\n([\s\S]*?)\n## /)?.[1] ?? '';
   const detailsInstall = readme.match(/### Install\n([\s\S]*?)\n#### Codex hook trust\n/)?.[1] ?? '';
   for (const [label, section] of [['top install', codexTop], ['Details Install', detailsInstall]]) {
     assert.match(section, /your own terminal/i, label);
     assert.match(section, /CODEX_HOME/, label);
-    assert.match(section, /wildcard/, label);
+    assert.match(section, /more than one version folder[\s\S]*newest/, label);
+    assert.match(section, /codex plugin marketplace upgrade/, label);
     assert.match(section, /\/hooks/, label);
     assert.match(section, /update/i, label);
   }
