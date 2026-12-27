@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.17 (2026-12-27)
+
+- Long commands are checked in time that grows with their length, not with its square. A command of 20,000 parts is checked several times faster, and the same holds when the parts sit inside `eval`, `sh -c` or a `$( )` substitution. Decisions are unchanged: the previous and the new check were compared on the repository's command fixtures and on 20,000 generated commands, with identical results.
+- Parts of a nested command are queued one at a time. A nested command of more than 65,536 parts is still examined part by part and is also treated as cut short, as before.
+- Lockfile dependencies unchanged from 0.7.16.
+
 ## 0.7.16 (2026-12-27)
 
 - Codex: the owner commands (`node runtime/policy-cli.cjs pending`, `approve`, `clear-origin`, `show`, `preset`, `push`, and `node runtime/control.cjs stop`) run bare from the installed Codex plugin folder now find Codex's plugin data folder by themselves, using the worker's recorded path spelling when a worker has run there so the command reaches the running worker, or the existing writable Codex data folder otherwise, and say `(found from this installation)` wherever `policy-cli.cjs` names the folder. An explicit `PLUGIN_DATA` or `CLAUDE_PLUGIN_DATA` still wins, managed installs with `PLUGIN_ROOT` set keep the existing fallback folder, and Claude Code layouts never derive a Codex folder and use the Claude Code command prefix when run bare.

@@ -125,15 +125,39 @@ test('writes and shell commands that target plugin state or the IPC directory ar
     assert.equal(permission(await engine.handle(call(command, `lookalike-${index}`, {cwd: workspace}))), 'allow', command);
   }
   // Oversized or pathological input never throws the scan into a fail-open.
-  for (const [index, command] of [`rm -rf ${'a/'.repeat(9000)}z`, `ls ${'/usr/*/* '.repeat(200)}`, `echo ${'node '.repeat(70000)}`, `${'cd a;'.repeat(20000)}rm -rf /var/tmp/x`].entries()) {
+  // Dec 27 2026: the same 20,000 parts inside a nested command (eval, sh -c, a substitution) are bounded too.
+  for (const [index, command] of [`rm -rf ${'a/'.repeat(9000)}z`, `ls ${'/usr/*/* '.repeat(200)}`, `echo ${'node '.repeat(70000)}`, `${'cd a;'.repeat(20000)}rm -rf /var/tmp/x`,
+    `eval '${'cd a;'.repeat(20000)}ls'`, `sh -c '${'cd a;'.repeat(20000)}ls'`, `echo $(${'cd a;'.repeat(20000)}ls)`].entries()) {
     const started = Date.now(); const result = await engine.handle(call(command, `bounded-${index}`, {cwd: workspace}));
-    assert.ok(Date.now() - started < 1500, `${index}: ${Date.now() - started}ms`); assert.equal(rows(engine).at(-1).decision.plugin.event, 'decision', String(index));
+    const took = Date.now() - started;
+    // The times are reported on every run, so a limit that is getting close shows before it is crossed.
+    t.diagnostic(`bounded input ${index}: ${took} ms of 1500`);
+    assert.ok(took < 1500, `${index}: ${took}ms`); assert.equal(rows(engine).at(-1).decision.plugin.event, 'decision', String(index));
     void result;
   }
   assert.equal(rows(engine).filter(row => row.decision.plugin.event === 'fail_open').length, 0);
   assert.equal(permission(await engine.handle(call('', 'ordinary-write', {tool: 'Write', input: {file_path: path.join(workspace, 'notes.txt'), content: 'x'}}))), 'allow');
   assert.equal(permission(await engine.handle(call('echo x > notes.txt', 'ordinary-shell'))), 'allow');
   assert.doesNotMatch(JSON.stringify(rows(engine)), new RegExp(data.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+});
+
+test('the command check takes time in proportion to the length of the command, not its square', () => {
+  // Dec 27 2026: taking each command from the front of the list made 20,000 parts cost their square (0.3 s on a
+  // laptop, 1.5 to 1.75 s on a slow machine, against a 1.5 s limit). A ratio does not depend on the machine: four
+  // times the parts costs about four times the time when the cost is in proportion, about sixteen when it is the
+  // square. Best of five each, so a busy machine cannot inflate one side.
+  const config = {version: 1};
+  const best = (parts, shape) => {
+    const command = shape(`${'cd a;'.repeat(parts)}ls`);
+    let least = Infinity;
+    for (let run = 0; run < 5; run++) { const started = process.hrtime.bigint(); scanCommands(config, 'Bash', {command}, {cwd: root, workspace: root}); least = Math.min(least, Number(process.hrtime.bigint() - started) / 1e6); }
+    return least;
+  };
+  for (const [label, shape] of [['top level', text => text], ['eval body', text => `eval '${text}'`]]) {
+    best(2000, shape); // warm up
+    const small = best(10000, shape), large = best(40000, shape);
+    assert.ok(large / small < 9, `${label}: 40,000 parts took ${large.toFixed(0)} ms against ${small.toFixed(0)} ms for 10,000 (${(large / small).toFixed(1)} times; in proportion is 4, the square is 16)`);
+  }
 });
 
 test('the approval token stays out of the deny message and the ledger; the operator lists it with pending', async t => {

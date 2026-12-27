@@ -11,7 +11,7 @@ const commandHash = config => hashPolicy(groups(config));
 // Every scan runs inside a hook with a two second host budget, so text, lines,
 // words, path depth and filesystem work are all bounded. A bound that drops
 // anything marks the scan incomplete; nothing here may throw into a fail-open.
-const MAX_SCAN_CHARS = 65536, LINE_CAP = 2048, WHOLE_CAP = 4096, MAX_LINES = 4096, MAX_WORDS = 512, MAX_COMPONENTS = 256, MAX_GLOB = 4096, MAX_BRACES = 64, MAX_WILDCARDS = 2;
+const MAX_SCAN_CHARS = 65536, LINE_CAP = 2048, WHOLE_CAP = 4096, MAX_LINES = 4096, MAX_WORDS = 512, MAX_COMPONENTS = 256, MAX_GLOB = 4096, MAX_BRACES = 64, MAX_WILDCARDS = 2, MAX_NESTED = 65536;
 // Verbs that change policy or approvals are never the agent's to run, on any host.
 const POLICY_VERBS = new Set(['preset', 'set-cap', 'set-depth', 'helper-model', 'block', 'allow', 'push', 'approve', 'quiet', 'benchmark', 'clear-origin']);
 // A move, copy or rename writes its destination and unlinks its source, so
@@ -495,7 +495,10 @@ function categories(tool, input, options) {
     if (declared !== undefined && cwd !== null && inside(realTarget(cwd, ctx.memo), ctx.roots())) stop('plugin_state');
     const stack = [];
     const relocated = lines.some(list => list.some(line => { const words = tokens(line); return ordered(words, is(/^env$/), is(/^(?:-C$|--chdir(?:=|$))/)) || ordered(words, is(/^sudo$/), is(/^(?:-D$|--chdir(?:=|$))/)); }));
-    const work = parsed.map(command => ({words: command.words, redirects: command.redirects, env: command.env}));
+    // The commands still to look at, kept in reverse so the next one is taken from the end: taking from the front of
+    // a long list moves every remaining entry each time, which made a 20,000-part command cost its square.
+    // The order looked at is unchanged: first to last, a nested command's parts before whatever followed it.
+    const work = parsed.map(command => ({words: command.words, redirects: command.redirects, env: command.env})).reverse();
     // A page deletion is looked for when a rule names it, or when requests from
     // other agents ask about deletes (untrustedOrigin categories).
     let pageWanted = null;
@@ -503,7 +506,15 @@ function categories(tool, input, options) {
       || (() => { const origin = require('./untrusted-origin.cjs').settings(options.config); return origin.action !== 'off' && origin.categories.has('page-delete'); })());
     const nested = text => {
       const parsing = {incomplete: false};
-      try { work.unshift(...segments(text, 0, parsing).map(item => ({words: item.words, redirects: item.redirects}))); } catch { parsing.incomplete = true; }
+      let parts = null;
+      try { parts = segments(text, 0, parsing); } catch { parsing.incomplete = true; }
+      if (parts) {
+        // Added one at a time, last first, so the first part is looked at next. Handing them over in one call failed
+        // inside the engine past about 100,000 parts, and the nested command's end and whatever followed it were then
+        // never looked at. A nested command that long is still treated as cut short: the raw text check runs as well.
+        if (parts.length > MAX_NESTED) parsing.incomplete = true;
+        for (let index = parts.length - 1; index >= 0; index--) work.push({words: parts[index].words, redirects: parts[index].redirects});
+      }
       if (parsing.incomplete) { ctx.incomplete = true; rawCategories(boundedLines(text, ctx), found); }
     };
     // A word that holds a whole command (the string after `npx -c`, a quoted
@@ -541,7 +552,7 @@ function categories(tool, input, options) {
     }
     let examined = 0;
     while (work.length) {
-      const command = work.shift();
+      const command = work.pop();
       let list = command.words.map(unescape).map(value => value.replace(/\$\{([A-Za-z_][\w]*)\}|\$([A-Za-z_][\w]*)/g, (match, a, b) => command.env?.get(a || b) ?? match));
       const redirects = command.redirects.map(unescape);
       let closes = false;
