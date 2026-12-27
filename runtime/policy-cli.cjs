@@ -3,7 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {randomUUID, createHash} = require('node:crypto');
-const {locations, hostContext} = require('./common.cjs');
+const {locations, hostContext, identifier, OWNER_FALLBACK, stripControl, shellQuote, ownerCommandPrefix} = require('./common.cjs');
+const OTHER_FOLDER_LINE = 'If your host uses another folder, run the command shown in the hold message.';
 const {validatePolicy} = require('./policy-schema.cjs');
 const {validateOrgPolicy, ROOT_FIELDS, SERVER_HELD_FIELDS} = require('./org-policy-contract.cjs');
 const UPSELL = 'Policy sync is part of Solo: your policy on up to three machines. agentguard.run/pricing';
@@ -54,8 +55,11 @@ function describe(state) {
   lines.push(config.helper_models?.enabled ? `Helper model: ${config.helper_models.model} after ${config.helper_models.token_budget} session tokens. Helper types: ${config.helper_models.helper_types.join(', ')}. Keep types: ${config.helper_models.keep_types.join(', ') || 'none'}.` : 'Helper model routing: off.');
   if ([config, ...Object.values(config.sessions ?? {})].some(scope => scope.max_depth != null || scope.helper_models?.enabled)) lines.push('Launch depth and helper model settings apply only on this machine. Policy sync does not include them.');
   const origin = require('./untrusted-origin.cjs').settings(config);
+  const originNetworkNote = origin.categories.has('network')
+    ? ` (network means every shell, connector, web, browser and computer call ${origin.action === 'block' ? 'is refused' : 'waits'})`
+    : '';
   lines.push(origin.action === 'off' ? 'Requests from other agents: off.'
-    : `Requests from other agents: once another agent's message enters a session, ${origin.action === 'block' ? 'refuse' : 'ask before'} ${[...origin.categories].map(name => name.replaceAll('-', ' ')).join(', ') || 'no'} calls until you send your own message. This setting applies only on this machine.`);
+    : `Requests from other agents: once another agent's message enters a session, ${origin.action === 'block' ? 'refuse' : 'ask before'} ${[...origin.categories].map(name => name.replaceAll('-', ' ')).join(', ') || 'no'} calls${originNetworkNote} until you approve a held call, run clear-origin, or in Claude Code send your own message. This setting applies only on this machine.`);
   for (const rule of config.toolRules ?? []) lines.push(`Tools matching ${JSON.stringify(rule.pattern)}: ${rule.unitCostCents === undefined ? 'price unchanged' : '$' + (rule.unitCostCents / 100).toFixed(2) + ' per call'}${rule.capability ? ', capability ' + rule.capability.replaceAll('_', ' ') : ''}.`);
   for (const [id, session] of Object.entries(config.sessions ?? {})) {
     lines.push(`Session ${id}:`);
@@ -70,7 +74,9 @@ function describe(state) {
   return lines.join('\n');
 }
 async function run(argv, options = {}) {
-  const data = options.data ?? locations().data, sessionId = options.sessionId ?? hostContext().sessionId ?? 'policy-cli';
+  const rawData = options.data ?? locations().data, data = path.resolve(rawData), sessionId = options.sessionId ?? hostContext().sessionId ?? 'policy-cli';
+  const displayData = stripControl(data);
+  const prefix = ownerCommandPrefix({data: rawData, host: options.host, cliPath: options.cliPath, env: options.env});
   const [command, ...args] = argv;
   if (command === 'quiet' && args.length === 1 && args[0] === 'on') {
     require('./upgrade-moments.cjs').dismiss();
@@ -81,8 +87,13 @@ async function run(argv, options = {}) {
   if (command === 'explain' && args.length === 1) {
     const state = require('./policy-state.cjs').policyState(data, sessionId, options);
     const builtIn = require('./guard-pack.cjs').RULES.find(rule => rule.id === (args[0] === 'page-guard' ? 'GP020' : args[0]));
-    if (builtIn) return `${builtIn.id}: ${builtIn.reason} Effective action: ${state.config.guardPack.rules[builtIn.id]}.`
-      + (builtIn.id === 'GP020' ? ` Internal link threshold: ${state.config.guardPack.pageGuard?.internalLinkThreshold ?? 3}. Checks edit and write tools; shell rewrites are not parsed. Files over 2 MB are skipped with a notice. Scan errors fail open with a recorded event. Claude Code asks in its permission prompt; Codex holds until the operator runs pending and approve <token> in their own terminal.` : '');
+    if (builtIn) {
+      const codexHold = prefix
+        ? `Codex holds the call. To allow once, run this in your own terminal and follow what it prints (to decline, do nothing): ${prefix} pending`
+        : `Codex holds the call. ${OWNER_FALLBACK}`;
+      return `${builtIn.id}: ${builtIn.reason} Effective action: ${state.config.guardPack.rules[builtIn.id]}.`
+        + (builtIn.id === 'GP020' ? ` Internal link threshold: ${state.config.guardPack.pageGuard?.internalLinkThreshold ?? 3}. Checks edit and write tools; shell rewrites are not parsed. Files over 2 MB are skipped with a notice. Scan errors fail open with a recorded event. Claude Code asks in its permission prompt; ${codexHold}` : '');
+    }
     const rule = (state.config.commandRuleGroups ?? [state.config.commandRules ?? []]).flat().find(rule => rule.id === args[0]);
     if (rule) return `${rule.id}: ${rule.action} ${rule.match?.replaceAll('-', ' ') ?? `shell commands matching ${JSON.stringify(rule.pattern)}`}. Last match wins within a policy layer; Team constraints still apply.`;
     throw new Error('Unknown rule ID.');
@@ -109,29 +120,55 @@ async function run(argv, options = {}) {
   }
   if (command === 'clear-origin' && args.length === 1) {
     // Another agent's message marked a session; the owner says they are back.
-    const id = args[0] === 'all' ? 'all' : require('./common.cjs').identifier(args[0], null);
+    const id = args[0] === 'all' ? 'all' : identifier(args[0], null);
     if (!id) throw new Error('Use clear-origin <session-id> or clear-origin all. pending shows the session id of a held call.');
     const origin = require('./untrusted-origin.cjs');
-    if (!require('./client.cjs').workerReady(require('./common.cjs').locations(data)) && !options.request) {
+    const none = `No marked session to clear in ${displayData}.\n${OTHER_FOLDER_LINE}`;
+    if (!require('./client.cjs').workerReady(locations(data)) && !options.request) {
       // No worker is running: clear the files it reads when it starts.
       let cleared = 0;
       if (id === 'all') cleared = origin.clearFiles(data);
       else if (origin.readState(data, id).tainted) { origin.writeState(data, id, {tainted: false, since: new Date().toISOString()}); cleared = 1; }
-      return cleared ? `Cleared ${cleared} marked session${cleared === 1 ? '' : 's'}. Calls run as usual until another agent's message arrives.` : 'No marked session to clear.';
+      return cleared ? `Cleared ${cleared} marked session${cleared === 1 ? '' : 's'} in ${displayData}. Calls run as usual until another agent's message arrives.` : none;
     }
     const result = await (options.request ?? require('./client.cjs').request)({control: 'origin-clear', sessionId: id}, {data, startWorker: false, timeoutMs: 4000});
     if (result.error || typeof result.cleared !== 'number') throw new Error(result.error ?? 'Clear unavailable. The mark is unchanged.');
-    return result.cleared ? `Cleared ${result.cleared} marked session${result.cleared === 1 ? '' : 's'}. Calls run as usual until another agent's message arrives.` : 'No marked session to clear.';
+    return result.cleared ? `Cleared ${result.cleared} marked session${result.cleared === 1 ? '' : 's'} in ${displayData}. Calls run as usual until another agent's message arrives.` : none;
   }
   if (command === 'approve' && args.length === 1) {
-    require('./policy-approval.cjs').approve(data, args[0]);
-    return 'Approved once for the exact pending call. Retry before the five-minute approval expires.';
+    require('./policy-approval.cjs').approve(data, args[0], options.now);
+    return 'Approved once for that exact call. Ask the agent to retry it within five minutes.';
   }
   if (command === 'pending' && !args.length) {
-    const list = require('./policy-approval.cjs').pending(data);
-    if (!list.length) return 'No held calls are waiting for approval.';
-    return list.map(item => `${item.token}  rule ${item.ruleId ?? 'unknown'}  tool ${item.toolName ?? 'unknown'}  session ${item.sessionId ?? 'unknown'}  input digest ${(item.inputDigest ?? '').slice(0, 12)}  expires in ${item.expiresInSeconds}s`)
-      .concat('Approve one exact call with: node runtime/policy-cli.cjs approve <token>. Confirm the call with the person driving the agent first.').join('\n');
+    const origin = require('./untrusted-origin.cjs');
+    const list = require('./policy-approval.cjs').pending(data, options.now);
+    const marked = origin.countMarked(data);
+    const markedLines = [`Marked sessions in ${displayData}: ${marked}.`];
+    if (marked > 0) markedLines.push(prefix ? `Clear all marks: ${prefix} clear-origin all` : 'In your own terminal, run policy-cli.cjs clear-origin all from this plugin\'s runtime folder with this session\'s data folder.');
+    if (!list.length) return [`No held calls in ${displayData}.`, OTHER_FOLDER_LINE, ...markedLines].join('\n');
+    const entries = list.flatMap(item => {
+      const rule = stripControl(item.ruleId ?? 'unknown') || 'unknown';
+      const tool = stripControl(item.toolName ?? 'unknown') || 'unknown';
+      const cleanSession = stripControl(item.sessionId ?? '');
+      const session = cleanSession || 'unknown';
+      const digest = stripControl((item.inputDigest ?? '').slice(0, 12));
+      const out = [
+        `${item.token}  rule ${rule}  tool ${tool}  session ${session}  input digest ${digest}  held ${item.heldSeconds ?? 0} s ago  expires in ${item.expiresInSeconds} s`,
+        prefix ? `  Approve once: ${prefix} approve ${item.token}`
+          : `  In your own terminal, run policy-cli.cjs approve ${item.token} from this plugin's runtime folder with this session's data folder.`,
+        '  To decline, do nothing: the call stays refused and this entry expires.',
+      ];
+      if (item.ruleId === origin.REASON) {
+        const state = cleanSession ? origin.readState(data, cleanSession) : null;
+        const cause = state?.tainted ? origin.originCauseSentence(state.originTool) : null;
+        if (cause) out.push(`  ${cause}`);
+        const quotedSession = cleanSession !== 'all' && identifier(cleanSession, null) ? shellQuote(cleanSession) : null;
+        if (prefix && quotedSession) out.push(`  If no other agent is involved, clear the mark: ${prefix} clear-origin ${quotedSession}`);
+        else if (!prefix) out.push('  If no other agent is involved, run policy-cli.cjs clear-origin from this plugin\'s runtime folder with this session\'s data folder.');
+      }
+      return out;
+    });
+    return [...entries, ...markedLines].join('\n');
   }
   let after = {...before};
   if (command === 'preset' && args.length === 1) {

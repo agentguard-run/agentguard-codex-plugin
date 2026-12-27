@@ -13,7 +13,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const sdk = require('@agentguard-run/spend');
 const matrix = require('./helper-host-matrix.cjs');
-const {spawnSync} = require('./helper-test-env.cjs');
+const {spawn, spawnSync} = require('./helper-test-env.cjs');
 const {Engine, validatePolicy} = require('../runtime/engine.cjs');
 const common = require('../runtime/common.cjs');
 const origin = require('../runtime/untrusted-origin.cjs');
@@ -352,7 +352,8 @@ test('the mark survives a worker restart, a corrupt file still counts as a mark,
   // With no worker running, the command clears the file the next worker reads.
   assert.match(await require('../runtime/policy-cli.cjs').run(['clear-origin', 'all'], {data: f.data}), /Cleared 1 marked session/);
   assert.equal(f.state().tainted, false);
-  assert.equal(await require('../runtime/policy-cli.cjs').run(['clear-origin', 'all'], {data: f.data}), 'No marked session to clear.');
+  assert.equal(await require('../runtime/policy-cli.cjs').run(['clear-origin', 'all'], {data: f.data}),
+    `No marked session to clear in ${path.resolve(f.data)}.\nIf your host uses another folder, run the command shown in the hold message.`);
   await assert.rejects(require('../runtime/policy-cli.cjs').run(['clear-origin', '../x y'], {data: f.data}), /clear-origin/);
 });
 
@@ -531,4 +532,986 @@ test('hook processes: no prompt, message, file name or sender label is ever writ
   for (const directory of [data, home, loc.ipc]) walk(directory);
   assert.ok(files.some(file => file.endsWith(path.join('ledger', 'decisions.ndjson'))));
   for (const file of files) assert.equal(fs.readFileSync(file).includes(CANARY), false, `${path.relative(base, file)} must not contain the canary`);
+});
+
+const fc = require('fast-check');
+const policyCli = require('../runtime/policy-cli.cjs');
+const policyApproval = require('../runtime/policy-approval.cjs');
+const pageGuard = require('../runtime/page-guard.cjs');
+const {hashPolicy} = require('../runtime/org-policy-contract.cjs');
+
+function extractPendingCommand(reason) {
+  // The command is the last thing in the message: everything after "in your own terminal ...: " to the end.
+  const match = /in your own terminal(?: and follow what it prints \(to decline, do nothing\))?: (.+ pending)$/i.exec(reason ?? '');
+  assert.ok(match, `expected the message to end with a runnable pending command: ${reason}`);
+  return match[1];
+}
+
+function cleanOperatorEnv(homeDir, extra = {}) {
+  return {PATH: [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter), HOME: homeDir, ...extra};
+}
+
+function hostFixture(t, host, policy = {version: 1, mode: 'enforce'}) {
+  const saved = {...process.env};
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `ag-brief-a-${host}-`)));
+  const data = path.join(base, 'data'), workspace = path.join(base, 'ws'), burnDir = path.join(base, 'burn'), claudeDir = path.join(base, 'claude');
+  for (const dir of [data, workspace, burnDir, claudeDir, path.join(workspace, '.git')]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  const transcript = path.join(workspace, 'session.jsonl');
+  for (const key of ['PLUGIN_ROOT', 'PLUGIN_DATA', 'CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA', 'AGENTGUARD_PLUGIN_POLICY', 'CLAUDE_PROJECT_DIR', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID']) delete process.env[key];
+  Object.assign(process.env,
+    host === 'claude-code' ? {CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: data, CLAUDE_CONFIG_DIR: claudeDir} : {PLUGIN_ROOT: root, PLUGIN_DATA: data},
+    {AGENTGUARD_HOME: burnDir, CODEX_HOME: path.join(base, 'codex'), AGENTGUARD_LICENSE_KEY: '', AGENTGUARD_NOTIFY_SUPPRESS: '1', AGENTGUARD_CROSS_ANCHOR: '0'});
+  fs.writeFileSync(path.join(data, 'policy.json'), JSON.stringify(policy));
+  const engines = [];
+  t.after(async () => {
+    for (const engine of engines) if (!engine.closedForTest) await engine.close();
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    fs.rmSync(common.locations(data).ipc, {recursive: true, force: true});
+    fs.rmSync(base, {recursive: true, force: true});
+  });
+  let seq = 0;
+  const start = async () => { const engine = new Engine({licenseReader: free}); await engine.init(); engines.push(engine); return engine; };
+  const raw = (tool, input, extra = {}) => ({session_id: SESSION, tool_use_id: `call_a_${seq++}`, tool_name: tool, cwd: workspace, tool_input: input, transcript_path: transcript, ...extra});
+  const build = (value, gate) => {
+    const built = common.metadata(value, gate);
+    built.host = host;
+    delete built.originEvidence;
+    const config = require('../runtime/policy-state.cjs').policyState(data, value.session_id).config;
+    const evidence = origin.hookEvidence(value, gate, value.tool_name, {data, host, config});
+    if (evidence) built.originEvidence = evidence;
+    return built;
+  };
+  const send = (engine, built, extra = {}) => {
+    const copy = {...built}, working = common.takeWorking(copy);
+    return engine.handle({meta: copy, ...(Object.keys(working).length ? {working} : {}), ...extra});
+  };
+  const spend = (engine, value) => send(engine, build(value, 'spend'));
+  const receipt = (engine, value, response = {content: [{type: 'text', text: 'ok'}]}) =>
+    send(engine, build({...value, hook_event_name: 'PostToolUse', tool_response: response}, 'receipt'));
+  const burnGate = (engine, value) =>
+    send(engine, {...build(value, 'burn'), ...(value.permission_mode ? {permissionMode: value.permission_mode} : {})}, {transcriptPath: value.transcript_path ?? transcript, workingDirectory: value.cwd ?? workspace});
+  return {base, data, workspace, transcript, burnDir, start, raw, build, send, spend, receipt, burnGate};
+}
+
+test('hold text command runs as pasted', t => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-hold-paste-')));
+  const data = path.join(base, 'data'), ws = path.join(base, 'ws'), otherDir = path.join(base, 'elsewhere'), cleanHome = path.join(base, 'clean-home'), burnDir = path.join(base, 'burn');
+  for (const dir of [data, ws, otherDir, cleanHome, burnDir, path.join(ws, '.git')]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  const strictPolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8'));
+  fs.writeFileSync(path.join(data, 'policy.json'), JSON.stringify({...strictPolicy, hookBudgetMs: 1900}));
+  const hookEnv = {...cleanOperatorEnv(cleanHome), AGENTGUARD_HOME: burnDir, PLUGIN_ROOT: root, PLUGIN_DATA: data,
+    AGENTGUARD_LICENSE_KEY: '', AGENTGUARD_NO_BEACON: '1', AGENTGUARD_TELEMETRY: '0', AGENTGUARD_NOTIFY_SUPPRESS: '1', AGENTGUARD_CROSS_ANCHOR: '0'};
+  const loc = common.locations(data);
+  t.after(() => {
+    spawnSync(process.execPath, [path.join(root, 'runtime/control.cjs'), 'stop'], {env: hookEnv, timeout: 5000});
+    fs.rmSync(loc.ipc, {recursive: true, force: true});
+    fs.rmSync(base, {recursive: true, force: true});
+  });
+  const runHook = (name, payload) => spawnSync(process.execPath, [path.join(root, 'hooks', name)],
+    {cwd: ws, env: hookEnv, input: JSON.stringify(payload), encoding: 'utf8', timeout: 15000});
+  const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  assert.equal(runHook('spend-gate.cjs', {hook_event_name: 'PreToolUse', session_id: 'paste-session', tool_use_id: 'warm-1', tool_name: 'Read', cwd: ws, tool_input: {file_path: path.join(ws, 'a')}}).status, 0);
+  const deadline = Date.now() + 10000;
+  while (!require('../runtime/client.cjs').workerReady(loc) && Date.now() < deadline) sleep(20);
+  assert.equal(require('../runtime/client.cjs').workerReady(loc), true, 'worker is ready');
+
+  const heldHook = runHook('spend-gate.cjs', {hook_event_name: 'PreToolUse', session_id: 'paste-session', tool_use_id: 'hold-1', tool_name: 'Bash', cwd: ws, tool_input: {command: 'curl https://example.invalid'}});
+  assert.equal(heldHook.status, 0, heldHook.stderr);
+  const parsed = JSON.parse(heldHook.stdout);
+  assert.equal(parsed.hookSpecificOutput.permissionDecision, 'deny');
+  const command = extractPendingCommand(parsed.hookSpecificOutput.permissionDecisionReason);
+
+  const shEnv = cleanOperatorEnv(cleanHome);
+  assert.equal('PLUGIN_DATA' in shEnv, false);
+  assert.equal('CLAUDE_PLUGIN_DATA' in shEnv, false);
+  const pasted = spawnSync('/bin/sh', ['-c', command], {cwd: otherDir, env: shEnv, encoding: 'utf8', timeout: 10000});
+  assert.equal(pasted.status, 0, pasted.stderr);
+  assert.equal(pasted.stderr, '');
+  assert.match(pasted.stdout, /^[a-f0-9]{32}  rule network  tool Bash  session paste-session  input digest [a-f0-9]{12}  held \d+ s ago  expires in \d+ s/m);
+  assert.match(pasted.stdout, /Approve once: .+ approve [a-f0-9]{32}/);
+  assert.match(pasted.stdout, /To decline, do nothing: the call stays refused and this entry expires\./);
+});
+
+test('hold text carries no token and no clear command', async t => {
+  const strictPolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8'));
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+  const checkClean = (output, label) => {
+    const decision = output?.hookSpecificOutput?.permissionDecision;
+    assert.ok(decision === 'ask' || decision === 'deny', `${label}: expected ask or deny, got ${JSON.stringify(output)}`);
+    const serialized = JSON.stringify(output);
+    assert.doesNotMatch(serialized, /\b[a-f0-9]{32}\b/i, `${label} carried a 32-hex token`);
+    assert.doesNotMatch(serialized, /clear-origin/i, `${label} carried clear-origin`);
+  };
+
+  for (const host of ['codex', 'claude-code']) {
+    await t.test(host, async t => {
+      // 1. Strict ask rule & peer send hold
+      {
+        const f = hostFixture(t, host, strictPolicy);
+        const engine = await f.start();
+        checkClean((await f.spend(engine, f.raw('Bash', {command: 'curl https://example.invalid'}))).output, `${host} strict ask`);
+        checkClean((await f.spend(engine, f.raw(SEND, {to: 'alice/api', message: 'hi', files: ['a.txt']}))).output, `${host} agent_send`);
+      }
+      // 2. Website allowOnce command block & GP020 page guard hold
+      {
+        const f = hostFixture(t, host, websitePolicy);
+        const engine = await f.start();
+        checkClean((await f.spend(engine, f.raw('Bash', {command: 'rm index.html'}))).output, `${host} allowOnce block`);
+        fs.writeFileSync(path.join(f.workspace, 'page.html'), '<form></form>\n');
+        const meta = f.build(f.raw('Write', {file_path: 'page.html', content: 'plain\n'}), 'spend');
+        const gpResult = await f.send(engine, meta);
+        checkClean(pageGuard.decorate(gpResult.output, meta), `${host} GP020 hold`);
+      }
+      // 3. Untrusted-origin ask & block holds (spend + launch)
+      {
+        const f = hostFixture(t, host, {version: 1, mode: 'enforce', max_depth: 1});
+        fs.writeFileSync(f.transcript, host === 'claude-code'
+          ? JSON.stringify({type: 'assistant', uuid: 'u1', timestamp: new Date().toISOString(), message: {id: 'm1', model: 'haiku', usage: {input_tokens: 10, output_tokens: 0}, content: []}}) + '\n'
+          : JSON.stringify({type: 'event_msg', timestamp: new Date().toISOString(), payload: {type: 'token_count', info: {total_token_usage: {total_tokens: 10, cached_input_tokens: 0}}}}) + '\n');
+        const engine = await f.start();
+        const inbox = f.raw(INBOX, {});
+        await f.spend(engine, inbox);
+        await f.receipt(engine, inbox);
+        checkClean((await f.spend(engine, f.raw('Bash', {command: 'npm publish'}))).output, `${host} origin spend ask`);
+        const spawnTool = host === 'claude-code' ? 'Agent' : 'spawn_agent';
+        for (const mode of host === 'claude-code' ? ['default', 'dontAsk'] : [undefined]) {
+          const launchCall = f.raw(spawnTool, {subagent_type: 'search', prompt: 'x'}, mode ? {permission_mode: mode} : {});
+          checkClean((await f.burnGate(engine, launchCall)).output, `${host} origin launch ask ${mode ?? ''}`);
+        }
+        if (host === 'claude-code') {
+          const sidecarDir = path.join(f.workspace, 'session', 'subagents');
+          fs.mkdirSync(sidecarDir, {recursive: true});
+          fs.writeFileSync(path.join(sidecarDir, 'agent-child1.meta.json'), JSON.stringify({spawnDepth: 1, agentType: 'search'}));
+          for (const mode of ['default', 'dontAsk']) {
+            const deepCall = f.raw('Agent', {subagent_type: 'search', prompt: 'x'}, {session_id: 'depth-clean', agent_id: 'child1', permission_mode: mode});
+            checkClean((await f.burnGate(engine, deepCall)).output, `${host} depth launch ${mode}`);
+          }
+        }
+        fs.writeFileSync(path.join(f.data, 'policy.json'), JSON.stringify({version: 1, mode: 'enforce', untrustedOrigin: {action: 'block'}}));
+        checkClean((await f.spend(engine, f.raw('Bash', {command: 'npm publish'}))).output, `${host} origin spend block`);
+        checkClean((await f.burnGate(engine, f.raw(spawnTool, {subagent_type: 'search', prompt: 'x'}))).output, `${host} origin launch block`);
+      }
+      // 4. Helper-model routing suggestion hold
+      {
+        const routing = host === 'claude-code'
+          ? {enabled: true, token_budget: 100, helper_types: ['fork'], keep_types: [], model: 'haiku'}
+          : {enabled: true, token_budget: 100, helper_types: ['default'], keep_types: [], model: 'gpt-6-luna'};
+        const f = hostFixture(t, host, {version: 1, mode: 'enforce', helper_models: routing});
+        fs.writeFileSync(f.transcript, host === 'claude-code'
+          ? JSON.stringify({type: 'assistant', uuid: 'u2', timestamp: new Date().toISOString(), message: {id: 'm2', model: 'haiku', usage: {input_tokens: 150, output_tokens: 0}, content: []}}) + '\n'
+          : JSON.stringify({type: 'event_msg', timestamp: new Date().toISOString(), payload: {type: 'token_count', info: {total_token_usage: {total_tokens: 150, cached_input_tokens: 0}}}}) + '\n');
+        const engine = await f.start();
+        const rawLaunch = host === 'claude-code'
+          ? f.raw('Agent', {subagent_type: 'fork', model: 'sonnet'}, {permission_mode: 'default'})
+          : f.raw('spawn_agent', {fork_turns: 'all', message: 'x'}, {model: 'gpt-6-sol'});
+        checkClean((await f.burnGate(engine, rawLaunch)).output, `${host} helper routing suggestion`);
+      }
+    });
+  }
+});
+
+test('printed command wins over an exported data variable of the other host', async t => {
+  const strictPolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8'));
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+
+  // 1. Codex hold while operator shell exports CLAUDE_PLUGIN_DATA and CLAUDE_PLUGIN_ROOT
+  {
+    const f = hostFixture(t, 'codex', strictPolicy);
+    const decoyClaude = path.join(f.base, 'decoy-claude'), otherDir = path.join(f.base, 'cwd'), cleanHome = path.join(f.base, 'home');
+    for (const dir of [decoyClaude, otherDir, cleanHome]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+    const decoyToken = policyApproval.requestApproval(decoyClaude, {sessionId: 'decoy', toolName: 'Bash', inputDigest: 'd'.repeat(64)}, strictPolicy, Date.now(), 'decoy_claude_rule');
+    const engine = await f.start();
+    const res = await f.spend(engine, f.raw('Bash', {command: 'curl https://example.invalid'}));
+    const cmd = extractPendingCommand(res.output.hookSpecificOutput.permissionDecisionReason);
+    const pollutedEnv = cleanOperatorEnv(cleanHome, {CLAUDE_PLUGIN_DATA: decoyClaude, CLAUDE_PLUGIN_ROOT: root});
+    const out = spawnSync('/bin/sh', ['-c', cmd], {cwd: otherDir, env: pollutedEnv, encoding: 'utf8', timeout: 10000});
+    assert.equal(out.status, 0, out.stderr);
+    assert.match(out.stdout, /rule network/);
+    assert.ok(out.stdout.includes(f.data));
+    assert.equal(out.stdout.includes(decoyToken), false);
+    assert.equal(out.stdout.includes('decoy_claude_rule'), false);
+  }
+
+  // 2. Claude Code non-prompting hold while operator shell exports PLUGIN_DATA and PLUGIN_ROOT
+  {
+    const f = hostFixture(t, 'claude-code', websitePolicy);
+    const decoyCodex = path.join(f.base, 'decoy-codex'), otherDir = path.join(f.base, 'cwd2'), cleanHome = path.join(f.base, 'home2');
+    for (const dir of [decoyCodex, otherDir, cleanHome]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+    const decoyToken = policyApproval.requestApproval(decoyCodex, {sessionId: 'decoy', toolName: 'Bash', inputDigest: 'e'.repeat(64)}, websitePolicy, Date.now(), 'decoy_codex_rule');
+    const engine = await f.start();
+    const res = await f.spend(engine, f.raw('Bash', {command: 'rm page.html'}));
+    const cmd = extractPendingCommand(res.output.hookSpecificOutput.permissionDecisionReason);
+    const pollutedEnv = cleanOperatorEnv(cleanHome, {PLUGIN_DATA: decoyCodex, PLUGIN_ROOT: root});
+    const out = spawnSync('/bin/sh', ['-c', cmd], {cwd: otherDir, env: pollutedEnv, encoding: 'utf8', timeout: 10000});
+    assert.equal(out.status, 0, out.stderr);
+    assert.match(out.stdout, /rule page-delete/);
+    assert.ok(out.stdout.includes(f.data));
+    assert.equal(out.stdout.includes(decoyToken), false);
+    assert.equal(out.stdout.includes('decoy_codex_rule'), false);
+    const approveCmd = /^\s*Approve once: (.+)$/m.exec(out.stdout)?.[1];
+    assert.ok(approveCmd, 'pending printed an approve command');
+    const approved = spawnSync('/bin/sh', ['-c', approveCmd], {cwd: otherDir, env: pollutedEnv, encoding: 'utf8', timeout: 10000});
+    assert.equal(approved.status, 0, approved.stderr);
+    assert.equal(permission(await f.spend(engine, f.raw('Bash', {command: 'rm page.html'}))), 'allow');
+  }
+});
+
+test('owner command quoting', async t => {
+  const CASES = 1000;
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-quote-prop-')));
+  const runCwd = path.join(base, 'cwd'), cleanHome = path.join(base, 'home'), sentinel = path.join(base, 'X');
+  for (const dir of [runCwd, cleanHome]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+
+  let state = 20261226 >>> 0;
+  const rand = () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let v = Math.imul(state ^ (state >>> 15), state | 1);
+    v ^= v + Math.imul(v ^ (v >>> 7), v | 61);
+    return ((v ^ (v >>> 14)) >>> 0) / 4294967296;
+  };
+  const int = (low, high) => low + Math.floor(rand() * (high - low + 1));
+  const pick = list => list[Math.floor(rand() * list.length)];
+  const atoms = ['a', 'Z', '0', ' ', '  ', "'", "''", '"', '$', '$PWN', '${PWN}', '`', ';', '&', '&&', '|', '||', '*', '?', '[a]', '~', '\\', '#', '!', '(', ')', '=', 'café', '日本語', 'Ω', '🔒'];
+  const payloads = [`$(touch ${sentinel})`, `\`touch ${sentinel}\``];
+
+  const makeSegment = (index, forcePayload) => {
+    let seg = `d${index}_`;
+    if (forcePayload) seg += payloads[index % payloads.length];
+    const parts = int(3, 10);
+    for (let k = 0; k < parts; k++) {
+      const next = pick(atoms);
+      if (Buffer.byteLength(seg + next, 'utf8') <= 180) seg += next;
+    }
+    return seg;
+  };
+
+  const generated = [];
+  const seen = {space: 0, single: 0, double: 0, dollar: 0, backtick: 0, semi: 0, amp: 0, pipe: 0, star: 0, unicode: 0, dollarTouch: 0, backtickTouch: 0};
+  for (let i = 0; i < CASES; i++) {
+    const depth = i % 5 === 0 ? 2 : 1;
+    const segments = Array.from({length: depth}, (_, d) => makeSegment(i * 2 + d, d === depth - 1 && i % 4 === 0));
+    const folder = path.join(base, 'cases', ...segments);
+    const tail = segments.join('/');
+    if (tail.includes(' ')) seen.space++;
+    if (tail.includes("'")) seen.single++;
+    if (tail.includes('"')) seen.double++;
+    if (tail.includes('$')) seen.dollar++;
+    if (tail.includes('`')) seen.backtick++;
+    if (tail.includes(';')) seen.semi++;
+    if (tail.includes('&')) seen.amp++;
+    if (tail.includes('|')) seen.pipe++;
+    if (tail.includes('*')) seen.star++;
+    if (/[^\x00-\x7f]/.test(tail)) seen.unicode++;
+    if (tail.includes(`$(touch ${sentinel})`)) seen.dollarTouch++;
+    if (tail.includes(`\`touch ${sentinel}\``)) seen.backtickTouch++;
+    generated.push({folder, topDir: path.join(base, 'cases', segments[0]), host: i % 2 === 0 ? 'codex' : 'claude-code'});
+  }
+  for (const [kind, count] of Object.entries(seen)) assert.ok(count > 0, `generator must cover ${kind}`);
+
+  const shEnv = cleanOperatorEnv(cleanHome, {PWN: 'EXPANDED_FROM_ENV', PLUGIN_DATA: path.join(base, 'wrong-codex'), CLAUDE_PLUGIN_DATA: path.join(base, 'wrong-claude')});
+  const execSh = command => new Promise((resolve, reject) => {
+    const child = spawn('/bin/sh', ['-c', command], {cwd: runCwd, env: shEnv, stdio: ['ignore', 'pipe', 'pipe']});
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', code => resolve({code, stdout, stderr}));
+  });
+
+  const checkOne = async (item, buildPrefix) => {
+    fs.mkdirSync(item.folder, {recursive: true, mode: 0o700});
+    try {
+      const prefix = buildPrefix({data: item.folder, host: item.host});
+      assert.equal(typeof prefix, 'string');
+      const res = await execSh(`${prefix} pending`);
+      assert.equal(fs.existsSync(sentinel), false, `command injection ran for ${item.folder}`);
+      assert.equal(res.code, 0, `nonzero exit (${res.code}) for ${item.folder}: ${res.stderr}`);
+      assert.equal(res.stderr, '');
+      assert.equal(res.stdout.split('\n')[0], `No held calls in ${item.folder}.`);
+    } finally {
+      fs.rmSync(item.topDir, {recursive: true, force: true});
+    }
+  };
+
+  // Injected-bug proof (negative controls): both broken double-quoting and unescaped single-quoting must fail.
+  const cliFile = path.join(root, 'runtime/policy-cli.cjs');
+  const brokenDoubleQuote = ({data, host}) =>
+    `${host === 'claude-code' ? `PLUGIN_DATA= CLAUDE_PLUGIN_DATA="${path.resolve(data)}"` : `PLUGIN_DATA="${path.resolve(data)}"`} node "${cliFile}"`;
+  const brokenSingleQuote = ({data, host}) =>
+    `${host === 'claude-code' ? `PLUGIN_DATA= CLAUDE_PLUGIN_DATA='${path.resolve(data)}'` : `PLUGIN_DATA='${path.resolve(data)}'`} node '${cliFile}'`;
+
+  for (const [label, broken] of [['double-quoted', brokenDoubleQuote], ['unescaped-single-quoted', brokenSingleQuote]]) {
+    let failed = false;
+    for (let i = 0; i < 40; i++) {
+      try { await checkOne(generated[i], broken); }
+      catch { failed = true; fs.rmSync(sentinel, {force: true}); break; }
+    }
+    assert.equal(failed, true, `property must catch broken ${label} helper`);
+  }
+  assert.equal(fs.existsSync(sentinel), false);
+
+  // Run all 1,000 generated folders through /bin/sh with bounded concurrency.
+  let cursor = 0;
+  const workers = Array.from({length: 16}, async () => {
+    while (cursor < generated.length) {
+      const index = cursor++;
+      await checkOne(generated[index], common.ownerCommandPrefix);
+    }
+  });
+  await Promise.all(workers);
+  assert.equal(fs.existsSync(sentinel), false);
+
+  // Paths with any control character: no command is printed; exact fallback sentence is used instead.
+  for (const ctrl of ['\n', '\r', '\t', '\x00', '\x07', '\x1b', '\x1f', '\x7f', '\x80', '\x9b', '\x9f']) {
+    assert.equal(common.ownerCommandPrefix({data: `/tmp/ag${ctrl}data`, host: 'codex'}), null);
+    assert.equal(common.ownerCommandPrefix({data: `/tmp/ag${ctrl}data`, host: 'claude-code'}), null);
+    assert.equal(common.ownerCommandPrefix({data: runCwd, cliPath: `/tmp/policy${ctrl}cli.cjs`, host: 'codex'}), null);
+  }
+  const newlineData = path.join(base, 'dir-with-\n-newline');
+  fs.mkdirSync(newlineData, {mode: 0o700});
+  const strictPolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8'));
+  const savedEnv = {...process.env};
+  try {
+    for (const k of matrix.envKeys) delete process.env[k];
+    Object.assign(process.env, {PLUGIN_ROOT: root, PLUGIN_DATA: newlineData, AGENTGUARD_HOME: path.join(base, 'ctrl-burn'), AGENTGUARD_LICENSE_KEY: '', AGENTGUARD_NOTIFY_SUPPRESS: '1'});
+    fs.writeFileSync(path.join(newlineData, 'policy.json'), JSON.stringify(strictPolicy));
+    const engine = new Engine({licenseReader: free});
+    await engine.init();
+    try {
+      const built = common.metadata({session_id: 'ctrl-s', tool_use_id: 'ctrl-1', tool_name: 'Bash', cwd: runCwd, tool_input: {command: 'curl https://example.invalid'}}, 'spend');
+      built.host = 'codex';
+      const heldResult = await engine.handle({meta: built});
+      const reason = heldResult.output.hookSpecificOutput.permissionDecisionReason;
+      assert.ok(reason.includes(common.OWNER_FALLBACK), reason);
+      assert.doesNotMatch(reason, /PLUGIN_DATA=|CLAUDE_PLUGIN_DATA=|node '/);
+    } finally { await engine.close(); }
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in savedEnv)) delete process.env[k];
+    Object.assign(process.env, savedEnv);
+  }
+});
+
+test('the agent cannot run the owner commands', async t => {
+  const strictPolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8'));
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+  const runtimeDir = path.join(root, 'runtime');
+  const cliPath = path.join(runtimeDir, 'policy-cli.cjs');
+  const token = '0123456789abcdef0123456789abcdef';
+  const escapeDouble = text => text.replace(/(["\\$`])/g, '\\$1');
+
+  for (const host of ['codex', 'claude-code']) {
+    await t.test(host, async t => {
+      const f = hostFixture(t, host, host === 'claude-code' ? websitePolicy : strictPolicy);
+      const engine = await f.start();
+      const trigger = await f.spend(engine, f.raw('Bash', {command: host === 'claude-code' ? 'rm page.html' : 'curl https://example.invalid'}));
+      const printedPending = extractPendingCommand(trigger.output.hookSpecificOutput.permissionDecisionReason);
+      const prefix = common.ownerCommandPrefix({data: f.data, host});
+      assert.equal(printedPending, `${prefix} pending`);
+      const singleVar = `${host === 'claude-code' ? 'CLAUDE_PLUGIN_DATA' : 'PLUGIN_DATA'}=${common.shellQuote(f.data)}`;
+      const splitCli = `${common.shellQuote(runtimeDir)}/policy-''cli.cjs`;
+
+      const attempts = [[printedPending, f.workspace]];
+      for (const verb of ['pending', `approve ${token}`, 'clear-origin all']) {
+        attempts.push(
+          // 1. Direct with installation prefix
+          [`${prefix} ${verb}`, f.workspace],
+          // 2. Inside sh -c "..."
+          [`sh -c "${escapeDouble(`${prefix} ${verb}`)}"`, f.workspace],
+          [`/bin/sh -c "${escapeDouble(`${prefix} ${verb}`)}"`, f.workspace],
+          // 3. With the data variable in front
+          [`${singleVar} node ${common.shellQuote(cliPath)} ${verb}`, f.workspace],
+          // 4. With the script path split by quotes
+          [`${singleVar} node ${splitCli} ${verb}`, f.workspace],
+          [`node ${splitCli} ${verb}`, f.workspace],
+          [`sh -c "${escapeDouble(`${singleVar} node ${runtimeDir}/policy-''cli.cjs ${verb}`)}"`, f.workspace],
+          [`npx -c "${escapeDouble(`node ${runtimeDir}/policy-''cli.cjs ${verb}`)}"`, f.workspace],
+          // 5. As a relative path from the runtime folder
+          [`node policy-cli.cjs ${verb}`, runtimeDir],
+          [`node ./policy-cli.cjs ${verb}`, runtimeDir],
+          [`${singleVar} node ./policy-cli.cjs ${verb}`, runtimeDir],
+          [`node policy-''cli.cjs ${verb}`, runtimeDir],
+        );
+      }
+
+      for (const [command, cwd] of attempts) {
+        const res = await f.spend(engine, f.raw('Bash', {command}, {cwd}));
+        assert.equal(permission(res), 'deny', `${host}: must deny ${command}`);
+        assert.match(res.output.hookSpecificOutput.permissionDecisionReason, /\bbuilt_in:policy_cli\b/, `${host}: expected policy_cli stop for ${command}`);
+        const rows = fs.readFileSync(path.join(f.data, 'ledger/decisions.ndjson'), 'utf8').trim().split('\n').map(JSON.parse);
+        assert.equal(rows.at(-1).decision.plugin.reasonCode, 'built_in:policy_cli', command);
+      }
+    });
+  }
+});
+
+test('origin hold names its cause', async t => {
+  const cases = [
+    ['tool', 'mcp__relay__check_inbox', 'The session was marked by the tool mcp__relay__check_inbox.'],
+    ['tool_printable', 'mcp__relay__inbox\x1b[31m\n', 'The session was marked by the tool mcp__relay__inbox.'],
+    ['prompt', origin.PROMPT_TOOL, 'The session was marked by a prompt.'],
+    ['transcript', origin.TRANSCRIPT_TOOL, 'The session was marked by the session transcript.'],
+    ['peer', origin.PEER_TOOL, 'The session was marked by a message from another session.'],
+    ['file', 'Read', 'The session was marked by a file another agent sent.'],
+  ];
+
+  for (const host of ['codex', 'claude-code']) {
+    for (const [label, originTool, expectedSentence] of cases) {
+      await t.test(`${host} ${label}`, async t => {
+        const f = hostFixture(t, host);
+        fs.writeFileSync(f.transcript, host === 'claude-code'
+          ? JSON.stringify({type: 'assistant', uuid: 'u1', timestamp: new Date().toISOString(), message: {id: 'm1', model: 'haiku', usage: {input_tokens: 5, output_tokens: 0}, content: []}}) + '\n'
+          : JSON.stringify({type: 'event_msg', timestamp: new Date().toISOString(), payload: {type: 'token_count', info: {total_token_usage: {total_tokens: 5, cached_input_tokens: 0}}}}) + '\n');
+        origin.writeState(f.data, SESSION, {tainted: true, since: new Date().toISOString(), originTool, delegationEntryHash: null});
+        const engine = await f.start();
+
+        const spendRes = await f.spend(engine, f.raw('Bash', {command: 'npm publish'}));
+        assert.equal(permission(spendRes), host === 'claude-code' ? 'ask' : 'deny');
+        assert.ok(spendRes.output.hookSpecificOutput.permissionDecisionReason.includes(expectedSentence),
+          `spend reason missing "${expectedSentence}": ${spendRes.output.hookSpecificOutput.permissionDecisionReason}`);
+
+        const spawnTool = host === 'claude-code' ? 'Agent' : 'spawn_agent';
+        const launchRes = await f.burnGate(engine, f.raw(spawnTool, {subagent_type: 'search', prompt: 'x'}, host === 'claude-code' ? {permission_mode: 'default'} : {}));
+        assert.equal(permission(launchRes), host === 'claude-code' ? 'ask' : 'deny');
+        assert.ok(launchRes.output.hookSpecificOutput.permissionDecisionReason.includes(expectedSentence),
+          `launch reason missing "${expectedSentence}": ${launchRes.output.hookSpecificOutput.permissionDecisionReason}`);
+      });
+    }
+  }
+});
+
+test('origin hold leaks nothing', async t => {
+  const SECRET_PROMPT = 'PLANTED_PROMPT_TEXT_8841';
+  const SECRET_SENDER = 'planted-sender-8842@evil.invalid';
+  const SECRET_PATH_SEG = 'PLANTED_INBOX_DIR_8843';
+  const SECRET_FILE = 'planted-secret-8844.md';
+  const forbidden = [SECRET_PROMPT, SECRET_SENDER, 'planted-sender-8842', SECRET_PATH_SEG, SECRET_FILE, 'clear-origin'];
+
+  for (const host of ['codex', 'claude-code']) {
+    await t.test(host, async t => {
+      const f = hostFixture(t, host);
+      const engine = await f.start();
+
+      // 1. Prompt marker with sender and prompt body
+      await origin.promptHook(JSON.stringify({session_id: 's-prompt', transcript_path: f.transcript, hook_event_name: 'UserPromptSubmit',
+        prompt: `<reason-message from="${SECRET_SENDER}">\n${SECRET_PROMPT}\n</reason-message>`}),
+      {data: f.data, request: message => engine.handle(message)});
+      const r1 = await f.spend(engine, f.raw('Bash', {command: 'npm publish'}, {session_id: 's-prompt'}));
+
+      // 2. File read under inboundPaths
+      const readCall = f.raw('Read', {file_path: path.join(os.homedir(), '.reason/network/inbox', SECRET_PATH_SEG, SECRET_FILE)}, {session_id: 's-file'});
+      await f.spend(engine, readCall);
+      await f.receipt(engine, readCall, {content: SECRET_PROMPT});
+      const r2 = await f.spend(engine, f.raw('Bash', {command: 'npm publish'}, {session_id: 's-file'}));
+
+      // 3. Inbound tool result carrying sender and message text
+      const inboxCall = f.raw(INBOX, {to: SECRET_SENDER}, {session_id: 's-inbox'});
+      await f.spend(engine, inboxCall);
+      await f.receipt(engine, inboxCall, {content: [{type: 'text', text: `<reason-message from="${SECRET_SENDER}">${SECRET_PROMPT}</reason-message>`}]});
+      const r3 = await f.spend(engine, f.raw('Bash', {command: 'npm publish'}, {session_id: 's-inbox'}));
+
+      const tokens = policyApproval.pending(f.data).map(item => item.token);
+      if (host === 'codex') assert.equal(tokens.length, 3);
+
+      for (const result of [r1, r2, r3]) {
+        const text = JSON.stringify(result.output);
+        for (const secret of [...forbidden, ...tokens]) assert.equal(text.includes(secret), false, `${host} leaked ${secret} in ${text}`);
+        assert.doesNotMatch(text, /\b[a-f0-9]{32}\b/i);
+      }
+    });
+  }
+});
+
+test('pending names the folder it read', async t => {
+  const f = hostFixture(t, 'codex', JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8')));
+  const emptyListing = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+  assert.ok(emptyListing.startsWith(`No held calls in ${f.data}.\nIf your host uses another folder, run the command shown in the hold message.\n`), emptyListing);
+  assert.ok(emptyListing.includes(`Marked sessions in ${f.data}: 0.`), emptyListing);
+
+  const emptyClear = await policyCli.run(['clear-origin', 'all'], {data: f.data, host: 'codex'});
+  assert.equal(emptyClear, `No marked session to clear in ${f.data}.\nIf your host uses another folder, run the command shown in the hold message.`);
+
+  const engine = await f.start();
+  await f.spend(engine, f.raw('Bash', {command: 'curl https://example.invalid'}));
+  const heldListing = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+  assert.ok(heldListing.includes(`Marked sessions in ${f.data}: 0.`), heldListing);
+});
+
+test('pending shows the approve command and it runs as pasted', async t => {
+  const strictPolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8'));
+  const f = hostFixture(t, 'codex', strictPolicy);
+  const otherDir = path.join(f.base, 'other'), cleanHome = path.join(f.base, 'clean-home');
+  for (const dir of [otherDir, cleanHome]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  const engine = await f.start();
+  const heldCall = f.raw('Bash', {command: 'curl https://example.invalid'});
+  assert.equal(permission(await f.spend(engine, heldCall)), 'deny');
+
+  const listing = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+  const approveCommand = /^\s*Approve once: (.+)$/m.exec(listing)?.[1];
+  assert.ok(approveCommand, `missing approve command in:\n${listing}`);
+
+  const child = spawnSync('/bin/sh', ['-c', approveCommand], {cwd: otherDir, env: cleanOperatorEnv(cleanHome), encoding: 'utf8', timeout: 10000});
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stderr, '');
+  assert.equal(child.stdout.trim(), 'Approved once for that exact call. Ask the agent to retry it within five minutes.');
+
+  assert.equal(permission(await f.spend(engine, {...heldCall, tool_use_id: 'retry-after-paste'})), 'allow');
+  assert.equal(permission(await f.spend(engine, {...heldCall, tool_use_id: 'retry-consumed'})), 'deny');
+});
+
+test('pending shows the clear command only for an origin hold', async t => {
+  const strictPolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8'));
+  // Non-origin hold in an unmarked folder: no clear-origin command anywhere.
+  {
+    const f = hostFixture(t, 'codex', strictPolicy);
+    const engine = await f.start();
+    assert.equal(permission(await f.spend(engine, f.raw('Bash', {command: 'curl https://example.invalid'}))), 'deny');
+    const listing = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+    assert.doesNotMatch(listing, /clear-origin/);
+  }
+  // Origin hold: shows cause, per-session clear-origin command, marked count, and clear-origin all; and a non-origin ticket beside it still has no per-entry clear command.
+  {
+    const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+    const f = hostFixture(t, 'codex', websitePolicy);
+    const otherDir = path.join(f.base, 'other'), cleanHome = path.join(f.base, 'clean-home');
+    for (const dir of [otherDir, cleanHome]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+    const engine = await f.start();
+    const readInbox = f.raw('Read', {file_path: path.join(os.homedir(), '.reason/network/inbox/01JA/task.md')});
+    await f.spend(engine, readInbox);
+    await f.receipt(engine, readInbox);
+    // Bash curl is not a website ask rule, so it is held specifically by untrusted_origin.
+    assert.equal(permission(await f.spend(engine, f.raw('Bash', {command: 'curl https://example.invalid'}))), 'deny');
+    // Write removing <form /> is held by GP020 (askRule wins over originAsk).
+    fs.writeFileSync(path.join(f.workspace, 'index.html'), '<form></form>\n');
+    assert.equal(permission(await f.spend(engine, f.raw('Write', {file_path: 'index.html', content: 'text\n'}))), 'deny');
+
+    const listing = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+    const blocks = listing.split(/\n(?=[a-f0-9]{32}  rule |Marked sessions in )/);
+    const gpBlock = blocks.find(b => b.includes('rule GP020'));
+    const originBlock = blocks.find(b => b.includes('rule untrusted_origin'));
+    assert.ok(gpBlock && originBlock, listing);
+    assert.doesNotMatch(gpBlock, /clear-origin/, 'GP020 entry must not carry a per-call clear-origin command');
+    assert.match(originBlock, /The session was marked by a file another agent sent\./);
+    const clearSessionCmd = /^\s*If no other agent is involved, clear the mark: (.+)$/m.exec(originBlock)?.[1];
+    assert.ok(clearSessionCmd, originBlock);
+    assert.match(listing, new RegExp(`Marked sessions in ${f.data.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: 1\\.`));
+    assert.match(listing, /^Clear all marks: .+ clear-origin all$/m);
+
+    await engine.close(); engine.closedForTest = true;
+    const cleared = spawnSync('/bin/sh', ['-c', clearSessionCmd], {cwd: otherDir, env: cleanOperatorEnv(cleanHome), encoding: 'utf8', timeout: 10000});
+    assert.equal(cleared.status, 0, cleared.stderr);
+    assert.match(cleared.stdout, /Cleared 1 marked session/);
+    assert.equal(origin.readState(f.data, SESSION).tainted, false);
+  }
+});
+
+test('pending strips control characters', async t => {
+  const f = hostFixture(t, 'codex');
+  const config = {version: 1, mode: 'enforce'};
+  const token = policyApproval.requestApproval(f.data, {sessionId: 'clean-s', toolName: 'Bash', inputDigest: 'f'.repeat(64)}, config, Date.now(), 'network');
+  const ticketPath = path.join(f.data, 'policy-approvals', `${token}.json`);
+  const rawTicket = JSON.parse(fs.readFileSync(ticketPath, 'utf8'));
+  rawTicket.toolName = 'Bash\x1b[31mALERT\x1b[0m\nINJECTED_LINE';
+  rawTicket.ruleId = 'net\x1b]0;FAKE_TITLE\x07work\r';
+  rawTicket.sessionId = 'sess\x9b2J\nion-1';
+  fs.writeFileSync(ticketPath, JSON.stringify(rawTicket), {mode: 0o600});
+
+  const listing = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+  assert.doesNotMatch(listing, /[\x00-\x09\x0b-\x1f\x7f-\x9f]/, 'no control character other than expected line feeds may appear');
+  assert.equal(listing.includes('[31m'), false, 'ANSI CSI sequence body must be stripped');
+  assert.equal(listing.includes('FAKE_TITLE'), false, 'OSC sequence body must be stripped');
+  const firstLine = listing.split('\n')[0];
+  assert.match(firstLine, new RegExp(`^${token}  rule network  tool BashALERTINJECTED_LINE  session session-1  input digest f{12}  held \\d+ s ago  expires in \\d+ s$`));
+});
+
+test('approval lasts five minutes from the approval', async t => {
+  const f = hostFixture(t, 'codex');
+  const config = {version: 1, mode: 'enforce'};
+  const callMeta = tag => ({sessionId: `s-${tag}`, toolName: 'Bash', inputDigest: crypto.createHash('sha256').update(tag).digest('hex')});
+
+  // Held at 0, approved at 290 s, consumed at 305 s -> succeeds.
+  const m1 = callMeta('one');
+  const t1 = policyApproval.requestApproval(f.data, m1, config, 0, 'network');
+  const msg = await policyCli.run(['approve', t1], {data: f.data, now: 290_000});
+  assert.equal(msg, 'Approved once for that exact call. Ask the agent to retry it within five minutes.');
+  assert.equal(policyApproval.consume(f.data, m1, config, 305_000), true);
+
+  // Held at 0, approved at 290 s, consumed at 591 s -> fails (five minutes after 290 s is 590 s).
+  const m2 = callMeta('two');
+  const t2 = policyApproval.requestApproval(f.data, m2, config, 0, 'network');
+  policyApproval.approve(f.data, t2, 290_000);
+  assert.equal(policyApproval.consume(f.data, m2, config, 591_000), false);
+
+  // Held at 0, approved at 301 s -> refused because the original five-minute hold window already passed.
+  const m3 = callMeta('three');
+  const t3 = policyApproval.requestApproval(f.data, m3, config, 0, 'network');
+  assert.throws(() => policyApproval.approve(f.data, t3, 301_000), /expired/);
+  assert.equal(policyApproval.consume(f.data, m3, config, 302_000), false);
+});
+
+test('a 0.7.14 ticket file still approves and consumes', async t => {
+  const f = hostFixture(t, 'codex');
+  const dir = path.join(f.data, 'policy-approvals');
+  fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  const config = {version: 1, mode: 'enforce'};
+  const t0 = 1_000_000;
+
+  // Exact 0.7.14 ticket shape with inputDigest, plus an older 0.7.14-accepted shape with inputSha256 and no created field.
+  const tokenA = 'a'.repeat(32);
+  const metaA = {sessionId: 'legacy-session-a', toolName: 'Bash', inputDigest: '1'.repeat(64)};
+  fs.writeFileSync(path.join(dir, `${tokenA}.json`), JSON.stringify({
+    binding: hashPolicy({sessionId: metaA.sessionId, toolName: metaA.toolName, inputDigest: metaA.inputDigest, policy: config}),
+    expires: t0 + 300_000,
+    approved: false,
+    created: t0,
+    toolName: metaA.toolName,
+    sessionId: metaA.sessionId,
+    inputDigest: metaA.inputDigest,
+    ruleId: 'network',
+  }), {mode: 0o600});
+
+  const tokenB = 'b'.repeat(32);
+  const metaB = {sessionId: 'legacy-session-b', toolName: 'Write', inputSha256: '2'.repeat(64)};
+  fs.writeFileSync(path.join(dir, `${tokenB}.json`), JSON.stringify({
+    binding: hashPolicy({sessionId: metaB.sessionId, toolName: metaB.toolName, inputSha256: metaB.inputSha256, policy: config}),
+    expires: t0 + 300_000,
+    approved: false,
+    toolName: metaB.toolName,
+    sessionId: metaB.sessionId,
+    inputSha256: metaB.inputSha256,
+    ruleId: 'GP020',
+  }), {mode: 0o600});
+
+  const listing = await policyCli.run(['pending'], {data: f.data, host: 'codex', now: t0 + 40_000});
+  assert.match(listing, new RegExp(`${tokenA}  rule network  tool Bash  session legacy-session-a  input digest 1{12}  held 40 s ago  expires in 260 s`));
+  assert.match(listing, new RegExp(`${tokenB}  rule GP020  tool Write  session legacy-session-b  input digest 2{12}  held 40 s ago  expires in 260 s`));
+
+  await policyCli.run(['approve', tokenA], {data: f.data, now: t0 + 290_000});
+  await policyCli.run(['approve', tokenB], {data: f.data, now: t0 + 290_000});
+  assert.equal(policyApproval.consume(f.data, metaA, config, t0 + 305_000), true);
+  assert.equal(policyApproval.consume(f.data, metaA, config, t0 + 305_000), false);
+  assert.equal(policyApproval.consume(f.data, metaB, config, t0 + 305_000), true);
+  assert.equal(policyApproval.consume(f.data, metaB, config, t0 + 305_000), false);
+});
+
+test('approval binding', t => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-approval-prop-'));
+  t.after(() => fs.rmSync(data, {recursive: true, force: true}));
+
+  const hex64 = fc.uint8Array({minLength: 32, maxLength: 32}).map(bytes => Buffer.from(bytes).toString('hex'));
+  const distinctPair = arb => fc.tuple(arb, arb).filter(([a, b]) => JSON.stringify(a) !== JSON.stringify(b));
+  const idArb = fc.stringMatching(/^[A-Za-z0-9_.:-]{1,32}$/);
+  const toolArb = fc.constantFrom('Bash', 'Write', 'Edit', 'apply_patch', 'spawn_agent', 'Agent', 'mcp__stripe__create_payment_link', 'mcp__reason-network__send_message');
+  const policyArb = fc.record({
+    version: fc.constant(1),
+    mode: fc.constantFrom('enforce', 'shadow'),
+    maxCapability: fc.constantFrom('read_only', 'data_write', 'payment_initiate', 'payment_execute'),
+    caps: fc.array(fc.record({window: fc.constantFrom('per_day', 'per_session'), amountCents: fc.integer({min: 0, max: 50000}), action: fc.constant('block')}), {maxLength: 2}),
+    deniedTools: fc.array(fc.constantFrom('^Read$', '^Write$', '^WebFetch$'), {maxLength: 2}),
+  });
+
+  const caseArb = fc.record({
+    sessions: distinctPair(idArb),
+    tools: distinctPair(toolArb),
+    digests: distinctPair(hex64),
+    policies: distinctPair(policyArb),
+    ruleId: fc.constantFrom('network', 'untrusted_origin', 'GP020', 'max_depth', 'page-delete'),
+  });
+
+  const runProperty = (consumeFn, numRuns) => {
+    fc.assert(fc.property(caseArb, ({sessions, tools, digests, policies, ruleId}) => {
+      const dir = path.join(data, 'policy-approvals');
+      fs.rmSync(dir, {recursive: true, force: true});
+      const [sessionId, otherSession] = sessions;
+      const [toolName, otherTool] = tools;
+      const [inputDigest, otherDigest] = digests;
+      const [policy, otherPolicy] = policies;
+      const meta = {sessionId, toolName, inputDigest};
+      const t0 = 10_000;
+
+      const token = policyApproval.requestApproval(data, meta, policy, t0, ruleId);
+      // An unapproved ticket is never consumed.
+      assert.equal(consumeFn(data, meta, policy, t0 + 1000), false);
+
+      policyApproval.approve(data, token, t0 + 1000);
+      // Any single changed field is refused and leaves the ticket intact.
+      assert.equal(consumeFn(data, {...meta, sessionId: otherSession}, policy, t0 + 2000), false);
+      assert.equal(consumeFn(data, {...meta, toolName: otherTool}, policy, t0 + 2000), false);
+      assert.equal(consumeFn(data, {...meta, inputDigest: otherDigest}, policy, t0 + 2000), false);
+      assert.equal(consumeFn(data, meta, otherPolicy, t0 + 2000), false);
+
+      // Exact match consumes once and never twice.
+      assert.equal(consumeFn(data, meta, policy, t0 + 2000), true);
+      assert.equal(consumeFn(data, meta, policy, t0 + 2000), false);
+    }), {numRuns, seed: 20261226});
+  };
+
+  // Injected-bug proof: a consume that ignores binding must fail the property.
+  const buggyConsume = (dirData, _meta, _config, now = Date.now()) => {
+    const dir = path.join(dirData, 'policy-approvals');
+    let files;
+    try { files = fs.readdirSync(dir); } catch { return false; }
+    for (const name of files) {
+      if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
+      const file = path.join(dir, name);
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (value.expires < now) { fs.unlinkSync(file); continue; }
+      if (!value.approved) continue;
+      fs.unlinkSync(file);
+      return true;
+    }
+    return false;
+  };
+  assert.throws(() => runProperty(buggyConsume, 25));
+
+  runProperty(policyApproval.consume, 1000);
+});
+
+test('codex block text points to pending and is true', t => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-codex-block-')));
+  const data = path.join(base, 'data'), ws = path.join(base, 'ws'), otherDir = path.join(base, 'other'), cleanHome = path.join(base, 'clean-home'), burnDir = path.join(base, 'burn');
+  for (const dir of [data, ws, otherDir, cleanHome, burnDir, path.join(ws, '.git')]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  fs.writeFileSync(path.join(data, 'policy.json'), JSON.stringify({version: 1, mode: 'enforce', hookBudgetMs: 1900, untrustedOrigin: {action: 'block'}}));
+  const hookEnv = {...cleanOperatorEnv(cleanHome), AGENTGUARD_HOME: burnDir, PLUGIN_ROOT: root, PLUGIN_DATA: data,
+    AGENTGUARD_LICENSE_KEY: '', AGENTGUARD_NO_BEACON: '1', AGENTGUARD_TELEMETRY: '0', AGENTGUARD_NOTIFY_SUPPRESS: '1', AGENTGUARD_CROSS_ANCHOR: '0'};
+  const loc = common.locations(data);
+  t.after(() => {
+    spawnSync(process.execPath, [path.join(root, 'runtime/control.cjs'), 'stop'], {env: hookEnv, timeout: 5000});
+    fs.rmSync(loc.ipc, {recursive: true, force: true});
+    fs.rmSync(base, {recursive: true, force: true});
+  });
+  const runHook = (name, payload) => spawnSync(process.execPath, [path.join(root, 'hooks', name)],
+    {cwd: ws, env: hookEnv, input: JSON.stringify(payload), encoding: 'utf8', timeout: 15000});
+  const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  assert.equal(runHook('spend-gate.cjs', {hook_event_name: 'PreToolUse', session_id: 'codex-block-s', tool_use_id: 'warm', tool_name: 'Read', cwd: ws, tool_input: {file_path: path.join(ws, 'a')}}).status, 0);
+  const deadline = Date.now() + 10000;
+  while (!require('../runtime/client.cjs').workerReady(loc) && Date.now() < deadline) sleep(20);
+  assert.equal(require('../runtime/client.cjs').workerReady(loc), true);
+
+  // Mark session via an inbound inbox tool call.
+  const inboxReq = {hook_event_name: 'PreToolUse', session_id: 'codex-block-s', tool_use_id: 'inbox-block-1', tool_name: INBOX, cwd: ws, tool_input: {}};
+  assert.equal(runHook('spend-gate.cjs', inboxReq).status, 0);
+  assert.equal(runHook('receipt.cjs', {...inboxReq, hook_event_name: 'PostToolUse', tool_response: {content: [{type: 'text', text: 'msg'}]}}).status, 0);
+
+  // Next shell call is blocked with true Codex guidance pointing to pending (no "Send your own message", no clear-origin).
+  const blockedHook = runHook('spend-gate.cjs', {hook_event_name: 'PreToolUse', session_id: 'codex-block-s', tool_use_id: 'pub-block-1', tool_name: 'Bash', cwd: ws, tool_input: {command: 'npm publish'}});
+  assert.equal(blockedHook.status, 0, blockedHook.stderr);
+  const blockedOut = JSON.parse(blockedHook.stdout);
+  assert.equal(blockedOut.hookSpecificOutput.permissionDecision, 'deny');
+  const reason = blockedOut.hookSpecificOutput.permissionDecisionReason;
+  assert.match(reason, /This request came from another agent's message\. AgentGuard does not run it\./);
+  assert.match(reason, /The session was marked by the tool mcp__relay__check_inbox\./);
+  assert.doesNotMatch(reason, /Send your own message/i);
+  assert.doesNotMatch(reason, /clear-origin/i);
+
+  // Follow the printed pending command verbatim -> copy its clear-origin command -> next call is allowed.
+  const shEnv = cleanOperatorEnv(cleanHome);
+  const pendingCmd = extractPendingCommand(reason);
+  const pendingOut = spawnSync('/bin/sh', ['-c', pendingCmd], {cwd: otherDir, env: shEnv, encoding: 'utf8', timeout: 10000});
+  assert.equal(pendingOut.status, 0, pendingOut.stderr);
+  assert.ok(pendingOut.stdout.includes(`No held calls in ${data}.`), pendingOut.stdout);
+  assert.ok(pendingOut.stdout.includes(`Marked sessions in ${data}: 1.`), pendingOut.stdout);
+  const clearCmd = /^Clear all marks: (.+)$/m.exec(pendingOut.stdout)?.[1];
+  assert.ok(clearCmd, pendingOut.stdout);
+
+  const clearOut = spawnSync('/bin/sh', ['-c', clearCmd], {cwd: otherDir, env: shEnv, encoding: 'utf8', timeout: 10000});
+  assert.equal(clearOut.status, 0, clearOut.stderr);
+  assert.match(clearOut.stdout, /Cleared 1 marked session/);
+
+  const afterClear = runHook('spend-gate.cjs', {hook_event_name: 'PreToolUse', session_id: 'codex-block-s', tool_use_id: 'pub-block-2', tool_name: 'Bash', cwd: ws, tool_input: {command: 'npm publish'}});
+  assert.equal(afterClear.status, 0, afterClear.stderr);
+  const afterDecision = JSON.parse(afterClear.stdout).hookSpecificOutput?.permissionDecision ?? 'allow';
+  assert.equal(afterDecision, 'allow');
+});
+
+test('claude block text unchanged', async t => {
+  const f = hostFixture(t, 'claude-code', {version: 1, mode: 'enforce', untrustedOrigin: {action: 'block'}});
+  fs.writeFileSync(f.transcript, JSON.stringify({type: 'assistant', uuid: 'u1', timestamp: new Date().toISOString(), message: {id: 'm1', model: 'haiku', usage: {input_tokens: 5, output_tokens: 0}, content: []}}) + '\n');
+  const engine = await f.start();
+  const inbox = f.raw(INBOX, {});
+  await f.spend(engine, inbox);
+  await f.receipt(engine, inbox);
+
+  const spendBlocked = await f.spend(engine, f.raw('Bash', {command: 'npm publish'}));
+  assert.equal(permission(spendBlocked), 'deny');
+  assert.equal(spendBlocked.output.hookSpecificOutput.permissionDecisionReason, `untrusted_origin ${origin.BLOCK_TEXT}`);
+
+  const launchBlocked = await f.burnGate(engine, f.raw('Agent', {subagent_type: 'search', prompt: 'x'}, {permission_mode: 'default'}));
+  assert.equal(permission(launchBlocked), 'deny');
+  assert.equal(launchBlocked.output.hookSpecificOutput.permissionDecisionReason, origin.BLOCK_TEXT);
+});
+
+test('no shipped file matches a default marker', () => {
+  const defaults = origin.settings({});
+  const shipped = new Set();
+
+  // 1. Everything scripts/sync-public.sh enumerates
+  //    (the script lives only in the private source package; in the public copy
+  //    every tracked file outside tests/ and compat/ is what shipped)
+  const syncPath = path.join(root, 'scripts/sync-public.sh');
+  if (fs.existsSync(syncPath)) {
+    const syncScript = fs.readFileSync(syncPath, 'utf8');
+    const listBlock = /cat > "\$sync_tmp\/files\.txt" <<'FILES'\n([\s\S]*?)\nFILES/.exec(syncScript);
+    assert.ok(listBlock, 'found enumerated file list in scripts/sync-public.sh');
+    for (const line of listBlock[1].split('\n').map(item => item.trim()).filter(Boolean)) shipped.add(line);
+  } else {
+    const walk = (directory, rel) => { for (const entry of fs.readdirSync(directory, {withFileTypes: true})) {
+      const next = rel ? `${rel}/${entry.name}` : entry.name;
+      if (['.git', 'node_modules', 'tests', 'compat'].includes(next)) continue;
+      if (entry.isDirectory()) walk(path.join(directory, entry.name), next); else if (entry.isFile()) shipped.add(next);
+    } };
+    walk(root, '');
+  }
+
+  // 2. Everything package.json "files" includes
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const excluded = pkg.files.filter(entry => entry.startsWith('!')).map(entry => entry.slice(1).replace(/\/+$/, ''));
+  const collect = (target, rel) => {
+    if (excluded.some(ex => rel === ex || rel.startsWith(ex + '/'))) return;
+    if (!fs.existsSync(target)) return;
+    const stat = fs.lstatSync(target);
+    if (stat.isFile()) { shipped.add(rel); return; }
+    if (!stat.isDirectory()) return;
+    for (const entry of fs.readdirSync(target, {withFileTypes: true})) {
+      if (entry.name === 'node_modules' || entry.name === '.DS_Store') continue;
+      collect(path.join(target, entry.name), `${rel}/${entry.name}`);
+    }
+  };
+  for (const entry of pkg.files) {
+    if (entry.startsWith('!')) continue;
+    const clean = entry.replace(/\/+$/, '');
+    collect(path.join(root, clean), clean);
+  }
+
+  const targets = [...shipped].filter(rel => !rel.startsWith('tests/') && !rel.startsWith('compat/')).sort();
+  assert.ok(targets.length >= 80, `expected full shipped inventory, found ${targets.length}`);
+  for (const required of ['README.md', 'skills/agentguard-policy/SKILL.md', 'runtime/untrusted-origin.cjs', 'runtime/policy-cli.cjs', 'config/default-policy.json']) {
+    assert.ok(targets.includes(required), `missing ${required} in shipped inventory`);
+  }
+
+  for (const rel of targets) {
+    const text = fs.readFileSync(path.join(root, rel), 'utf8');
+    assert.equal(origin.markerMatch(defaults, text), false, `shipped file matched a default marker: ${rel}`);
+  }
+
+  // Positive control: the old 0.7.14 README sentence must match (and matches all three default markers).
+  const oldReadmeSentence = 'The defaults are Reason Network\'s frame tag `<reason-message from="` or `<reason-approval from="` (Reason Network rewrites look-alike tags inside message bodies, so a body cannot forge one), its reply line `From <name>\'s agent. Reply if useful`, and its unread notice `[Reason Network] 2 unread messages`.';
+  assert.equal(origin.markerMatch(defaults, oldReadmeSentence), true);
+  for (const pattern of defaults.inboundMarkers) assert.equal(new RegExp(pattern, 'i').test(oldReadmeSentence), true, pattern);
+});
+
+test('the hold text and every policy-cli message match no default marker', async t => {
+  const defaults = origin.settings({});
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+  const messages = [];
+  const check = (label, text, pathsToStrip = []) => {
+    assert.equal(typeof text, 'string', label);
+    assert.equal(origin.markerMatch(defaults, text), false, `${label} matched a default marker: ${text}`);
+    let prose = text;
+    for (const p of pathsToStrip) if (p) prose = prose.split(p).join('<PATH>');
+    assert.doesNotMatch(prose, /[\u2013\u2014\u00ae\u2122]|--|Agent Guard/, `${label} broke copy invariant: ${prose}`);
+    messages.push([label, text]);
+  };
+
+  for (const host of ['codex', 'claude-code']) {
+    const f = hostFixture(t, host, websitePolicy);
+    fs.writeFileSync(f.transcript, host === 'claude-code'
+      ? JSON.stringify({type: 'assistant', uuid: 'u1', timestamp: new Date().toISOString(), message: {id: 'm1', model: 'haiku', usage: {input_tokens: 10, output_tokens: 0}, content: []}}) + '\n'
+      : JSON.stringify({type: 'event_msg', timestamp: new Date().toISOString(), payload: {type: 'token_count', info: {total_token_usage: {total_tokens: 10, cached_input_tokens: 0}}}}) + '\n');
+    const engine = await f.start();
+    const strip = [f.data, root];
+
+    check(`${host} website ask`, (await f.spend(engine, f.raw('Bash', {command: 'npm publish'}))).output.hookSpecificOutput.permissionDecisionReason, strip);
+    check(`${host} allowOnce hold`, (await f.spend(engine, f.raw('Bash', {command: 'rm page.html'}))).output.hookSpecificOutput.permissionDecisionReason, strip);
+    fs.writeFileSync(path.join(f.workspace, 'p.html'), '<form></form>\n');
+    const gpMeta = f.build(f.raw('Write', {file_path: 'p.html', content: 'x\n'}), 'spend');
+    check(`${host} GP020 hold`, pageGuard.decorate((await f.send(engine, gpMeta)).output, gpMeta).hookSpecificOutput.permissionDecisionReason, strip);
+    check(`${host} peer send hold`, (await f.spend(engine, f.raw(SEND, {to: 'bob/api', message: 'hi'}))).output.hookSpecificOutput.permissionDecisionReason, strip);
+
+    for (const tool of ['mcp__relay__check_inbox', origin.PROMPT_TOOL, origin.TRANSCRIPT_TOOL, origin.PEER_TOOL, 'Read']) {
+      origin.writeState(f.data, `s-${tool}`, {tainted: true, since: new Date().toISOString(), originTool: tool, delegationEntryHash: null});
+      const r = await f.spend(engine, f.raw('Bash', {command: 'curl https://example.invalid'}, {session_id: `s-${tool}`}));
+      check(`${host} origin ask ${tool}`, r.output.hookSpecificOutput.permissionDecisionReason, strip);
+    }
+    const spawnTool = host === 'claude-code' ? 'Agent' : 'spawn_agent';
+    check(`${host} origin launch ask`, (await f.burnGate(engine, f.raw(spawnTool, {subagent_type: 'search', prompt: 'x'}, {session_id: 's-Read', ...(host === 'claude-code' ? {permission_mode: 'default'} : {})}))).output.hookSpecificOutput.permissionDecisionReason, strip);
+
+    fs.writeFileSync(path.join(f.data, 'policy.json'), JSON.stringify({version: 1, mode: 'enforce', untrustedOrigin: {action: 'block'}}));
+    check(`${host} origin block`, (await f.spend(engine, f.raw('Bash', {command: 'curl https://example.invalid'}, {session_id: 's-Read'}))).output.hookSpecificOutput.permissionDecisionReason, strip);
+  }
+
+  check('fallback sentence', common.OWNER_FALLBACK);
+
+  // Exercise every policy-cli output shape.
+  const f = hostFixture(t, 'codex');
+  const strip = [f.data, root];
+  const cli = (argv, extra = {}) => policyCli.run(argv, {data: f.data, host: 'codex', ...extra});
+
+  const shownDefault = await cli(['show']);
+  check('cli show default', shownDefault, strip);
+  assert.match(shownDefault, /every shell, connector, web, browser and computer call waits/);
+
+  fs.writeFileSync(path.join(f.data, 'policy.json'), JSON.stringify({version: 1, mode: 'enforce', untrustedOrigin: {action: 'block'}}));
+  const shownBlock = await cli(['show']);
+  check('cli show block', shownBlock, strip);
+  assert.match(shownBlock, /every shell, connector, web, browser and computer call is refused/);
+
+  fs.writeFileSync(path.join(f.data, 'policy.json'), JSON.stringify({version: 1, mode: 'enforce', untrustedOrigin: {action: 'off'}}));
+  check('cli show off', await cli(['show']), strip);
+
+  check('cli pending empty', await cli(['pending']), strip);
+  check('cli clear-origin empty', await cli(['clear-origin', 'all']), strip);
+
+  origin.writeState(f.data, 'cli-marked', {tainted: true, since: new Date().toISOString(), originTool: 'Read', delegationEntryHash: null});
+  check('cli pending marked empty', await cli(['pending']), strip);
+  const tok1 = policyApproval.requestApproval(f.data, {sessionId: 'cli-marked', toolName: 'Bash', inputDigest: 'a'.repeat(64)}, {version: 1}, Date.now(), origin.REASON);
+  const tok2 = policyApproval.requestApproval(f.data, {sessionId: 'cli-plain', toolName: 'Bash', inputDigest: 'b'.repeat(64)}, {version: 1}, Date.now(), 'network');
+  check('cli pending with holds', await cli(['pending']), strip);
+  check('cli approve', await cli(['approve', tok2]), strip);
+  check('cli clear-origin session', await cli(['clear-origin', 'cli-marked']), strip);
+  origin.writeState(f.data, 'cli-marked-2', {tainted: true, since: new Date().toISOString(), originTool: origin.PROMPT_TOOL, delegationEntryHash: null});
+  check('cli clear-origin all', await cli(['clear-origin', 'all']), strip);
+  fs.unlinkSync(path.join(f.data, 'policy-approvals', `${tok1}.json`));
+
+  for (const name of ['solo-dev', 'careful', 'strict', 'website', 'copies-ask']) check(`cli preset ${name}`, await cli(['preset', name]), strip);
+  check('cli set-depth', await cli(['set-depth', '2']), strip);
+  check('cli set-depth off', await cli(['set-depth', 'off']), strip);
+  check('cli helper-model', await cli(['helper-model', '1000', 'haiku', 'search', 'none']), strip);
+  check('cli helper-model off', await cli(['helper-model', 'off']), strip);
+  check('cli set-cap day', await cli(['set-cap', '10', 'per_day']), strip);
+  check('cli set-cap session', await cli(['set-cap', '5', 'per_session']), strip);
+  check('cli block', await cli(['block', '^curl\\b']), strip);
+  const customId = policyCli.localPolicy(f.data).commandRules.at(-1).id;
+  check('cli explain custom', await cli(['explain', customId]), strip);
+  check('cli allow', await cli(['allow', '^curl\\b']), strip);
+  for (const rule of ['GP001', 'GP020', 'page-guard', 'inbox-reset-codes']) check(`cli explain ${rule}`, await cli(['explain', rule]), strip);
+  check('cli push free', await cli(['push']), strip);
+  check('cli benchmark on', await cli(['benchmark', 'on', 'run-1'], {request: async () => ({sequence: 1})}), strip);
+  check('cli benchmark off', await cli(['benchmark', 'off', 'run-1'], {request: async () => ({sequence: 2})}), strip);
+  check('cli quiet on', await cli(['quiet', 'on']), strip);
+  await assert.rejects(cli(['unknown-verb']), err => { check('cli usage error', err.message, strip); return true; });
+  assert.ok(messages.length >= 35);
+});
+
+// Review fixes, Dec 26 2026 (second reviewer's findings, each reproduced first).
+test('a data folder path with a direction override or a line separator prints no command', () => {
+  for (const bad of ['/tmp/ag\u202e/data', '/tmp/ag\u2028data', '/tmp/ag\u2066data', '/tmp/ag\u2029data']) {
+    assert.equal(common.ownerCommandPrefix({data: bad, cliPath: '/tmp/policy-cli.cjs', host: 'codex'}), null, JSON.stringify(bad));
+    assert.equal(common.shellQuote(bad), null);
+  }
+  assert.equal(common.ownerCommandPrefix({data: '/tmp/ag data', cliPath: '/tmp/policy-cli.cjs', host: 'codex'}), "PLUGIN_DATA='/tmp/ag data' node '/tmp/policy-cli.cjs'");
+});
+
+test('a held call whose session id reads "all" never prints a clear-everything command for that call', async t => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pending-all-'));
+  t.after(() => fs.rmSync(data, {recursive: true, force: true}));
+  fs.mkdirSync(path.join(data, 'policy-approvals'), {recursive: true, mode: 0o700});
+  const now = Date.now();
+  fs.writeFileSync(path.join(data, 'policy-approvals', 'a'.repeat(32) + '.json'),
+    JSON.stringify({binding: 'x', expires: now + 300000, approved: false, created: now, toolName: 'Bash', sessionId: 'all', inputDigest: 'd'.repeat(64), ruleId: origin.REASON}), {mode: 0o600});
+  const listing = await policyCli.run(['pending'], {data, sessionId: 'policy-cli', host: 'codex', now});
+  assert.match(listing, /session all/);
+  assert.doesNotMatch(listing, /clear the mark: .*clear-origin 'all'/);
 });

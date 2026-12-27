@@ -41,7 +41,7 @@ function requestApproval(data, meta, config, now = Date.now(), ruleId = null) {
 function approve(data, token, now = Date.now()) {
   const file = ticketFile(data, token), value = read(file);
   if (value.expires < now || value.approved) throw new Error('Approval expired or already granted.');
-  require('./client.cjs').writeMessage(file, {...value, approved: true});
+  require('./client.cjs').writeMessage(file, {...value, approved: true, expires: now + 300000});
 }
 function pending(data, now = Date.now()) {
   let files;
@@ -52,8 +52,11 @@ function pending(data, now = Date.now()) {
     try {
       const value = read(path.join(directory(data), name));
       if (value.expires < now || value.approved) continue;
+      const created = Number.isFinite(value.created) ? value.created : value.expires - 300000;
       list.push({token: name.slice(0, 32), ruleId: value.ruleId ?? null, toolName: value.toolName ?? null, sessionId: value.sessionId ?? null,
-        inputDigest: value.inputDigest ?? value.inputSha256 ?? null, expiresInSeconds: Math.max(0, Math.round((value.expires - now) / 1000))});
+        inputDigest: value.inputDigest ?? value.inputSha256 ?? null,
+        heldSeconds: Math.max(0, Math.round((now - created) / 1000)),
+        expiresInSeconds: Math.max(0, Math.round((value.expires - now) / 1000))});
     } catch { /* Unreadable tickets are not listed and cannot grant permission. */ }
   }
   return list;

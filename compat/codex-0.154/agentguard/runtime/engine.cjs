@@ -12,7 +12,7 @@ const { OwnedLogStore } = require('./owned-log.cjs');
 const {readSessionLicense} = require('./license.cjs');
 const {guardResult} = require('./guard-pack.cjs');
 const {notifyStop} = require('./notify-stop.cjs');
-const { locations, allow, deny, stopDeny, SPAWN, hostContext, runBurnHook, matchingExternalBurn, outcomeFlow, minimumCapability, identifier, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors } = require('./common.cjs');
+const { locations, allow, deny, stopDeny, SPAWN, hostContext, runBurnHook, matchingExternalBurn, outcomeFlow, minimumCapability, identifier, OWNER_FALLBACK, ownerCommandPrefix, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors } = require('./common.cjs');
 // Reading a session for Burn (its tokens, its sub-agents, Burn's pace notes) costs time in proportion to the
 // session. A hook waits a quarter of a second for the worker. A session whose reading takes longer than
 // SLOW_READ_MS, or one this worker has not read yet whose transcripts are larger than SLOW_SESSION_BYTES, is read
@@ -180,6 +180,17 @@ class Engine {
   originFields(sessionId) {
     const state = this.originState(sessionId);
     return state.tainted ? {origin: origin.ORIGIN, delegation_entry_hash: state.delegationEntryHash ?? null} : {};
+  }
+  commandPrefix(meta) { return ownerCommandPrefix({data: this.loc.data, host: meta.host}); }
+  holdInstruction(meta, allowOnceLead = false) {
+    const prefix = this.commandPrefix(meta);
+    if (!prefix) return OWNER_FALLBACK;
+    // The command comes last with nothing after it: copied to the end of the line, it still runs.
+    return `To allow once, run this in your own terminal and follow what it prints (to decline, do nothing): ${prefix} pending`;
+  }
+  originAskReason(sessionId) { return origin.originAskText(this.originState(sessionId).originTool); }
+  originBlockReason(meta) {
+    return meta.host === 'claude-code' ? origin.BLOCK_TEXT : origin.originCodexBlockText(this.originState(meta.sessionId).originTool, this.commandPrefix(meta));
   }
   // The configured categories this call falls in while the session is marked,
   // or null when the mark, the setting or the call leaves nothing to hold.
@@ -819,10 +830,10 @@ class Engine {
       // A launch held for the person's answer is evaluated again, never replayed as a denial.
       const launchRecheck = previous?.plugin.launch && (previous.plugin.launch.maxDepth !== null || previous.plugin.launch.modelDecision !== 'off');
       if (previous && !launchRecheck && !meta.pageGuard && !previous.plugin.approvalNeeded && previous.plugin.asked !== true) {
-        if (previous.action !== 'block') return {output: {...(previous.plugin.approvalRuleId ? {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: previous.plugin.approvalRuleId === origin.REASON ? origin.ASK_TEXT : `AgentGuard ${previous.plugin.approvalRuleId} requires your approval for this call. Allow this one call in the permission prompt.`}} : allow()), ...(previous.plugin.guardPackMessage ? {systemMessage: previous.plugin.guardPackMessage} : {})}};
+        if (previous.action !== 'block') return {output: {...(previous.plugin.approvalRuleId ? {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: previous.plugin.approvalRuleId === origin.REASON ? this.originAskReason(meta.sessionId) : `AgentGuard ${previous.plugin.approvalRuleId} requires your approval for this call. Allow this one call in the permission prompt.`}} : allow()), ...(previous.plugin.guardPackMessage ? {systemMessage: previous.plugin.guardPackMessage} : {})}};
         // A prior denial must not survive a switch to shadow mode.
         const {mode} = this.context(meta);
-        if (mode === 'enforce') return {output: /^burn_override:/.test(previous.plugin.reasonCode ?? '') ? stopDeny(overrideRefusal(meta.host)) : deny(previous.reasons.join('; '))};
+        if (mode === 'enforce') return {output: /^burn_override:/.test(previous.plugin.reasonCode ?? '') ? stopDeny(overrideRefusal(meta.host)) : deny(previous.reasons.join('; ') + (previous.plugin.reasonCode === origin.REASON ? ` ${this.originBlockReason(meta)}` : ''))};
       }
       if (meta.gate === 'burn') return await this.burn(meta, message.transcriptPath, message.workingDirectory, transient);
       return await this.spend(meta, transient);
@@ -970,9 +981,9 @@ class Engine {
     if (untrusted) mirror.plugin.originCategories = untrusted.categories;
     if (untrusted?.action === 'block' && mode === 'enforce' && initial !== 'deny') {
       mirror.action = 'block'; mirror.reasons.push(origin.REASON);
-      return {output: deny(origin.BLOCK_TEXT), changed: true};
+      return {output: deny(this.originBlockReason(meta)), changed: true};
     }
-    if (untrusted?.action === 'ask') reasons.push(origin.ASK_TEXT);
+    if (untrusted?.action === 'ask') reasons.push(this.originAskReason(meta.sessionId));
     let held = false;
     if (reasons.length && mode === 'enforce' && initial !== 'deny') {
       const why = reasons.join(' ');
@@ -981,7 +992,7 @@ class Engine {
         mirror.plugin.asked = true; held = true;
       } else if (!require('./policy-approval.cjs').consume(this.loc.data, meta, config)) {
         require('./policy-approval.cjs').requestApproval(this.loc.data, meta, config, Date.now(), launch.depthDecision === 'over_limit' ? 'max_depth' : untrusted ? origin.REASON : 'helper_model');
-        output = deny(`${why} The launch is paused until you allow it. In your own terminal, run node runtime/policy-cli.cjs pending, approve the exact call, then retry.`);
+        output = deny(`${why} The launch is paused until you allow it. ${this.holdInstruction(meta)}`);
         mirror.plugin.approvalNeeded = true; held = true;
       } else if (untrusted) mirror.plugin.approved_by = 'owner';
       if (held) mirror.action = 'block';
@@ -1103,7 +1114,7 @@ class Engine {
     const team = await this.teamGate(meta, unitCostCents);
     if (team.block) reason ||= 'team_cap_reached';
     let approvalOutput, commandHeld = false, approvedOnce = false;
-    const once = 'To allow once, the operator runs node runtime/policy-cli.cjs pending, then node runtime/policy-cli.cjs approve <token> in their own terminal. Retry the exact call within five minutes.';
+    const once = this.holdInstruction(meta, true);
     if (command?.action === 'block' && command.allowOnce && reason === `command_rule:${command.id}` && mode === 'enforce') {
       approvedOnce = require('./policy-approval.cjs').consume(this.loc.data, meta, config);
       if (approvedOnce) reason = undefined;
@@ -1111,16 +1122,17 @@ class Engine {
     }
     const askRule = guard.ask ? 'GP020' : command?.action === 'ask' ? command.id : null;
     const originAsk = untrusted?.action === 'ask', sendAsk = sendHold && reason !== origin.REASON;
+    const originAskMessage = originAsk ? this.originAskReason(meta.sessionId) : null;
     const approvalRule = askRule ?? (originAsk ? origin.REASON : sendAsk ? origin.SEND_REASON : null);
     let approvedByOwner = false;
     if (!reason && approvalRule && mode === 'enforce' && !approvedOnce) {
       if (meta.host === 'claude-code') approvalOutput = {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason:
-        [askRule ? `AgentGuard ${askRule} requires your approval for this call. Allow this one call in the permission prompt.` : null, originAsk ? origin.ASK_TEXT : null, sendAsk ? origin.SEND_TEXT : null].filter(Boolean).join(' ')}};
+        [askRule ? `AgentGuard ${askRule} requires your approval for this call. Allow this one call in the permission prompt.` : null, originAskMessage, sendAsk ? origin.SEND_TEXT : null].filter(Boolean).join(' ')}};
       else if (!require('./policy-approval.cjs').consume(this.loc.data, meta, config)) {
         // The token never reaches the model or the ledger. The operator lists
         // held calls with `policy-cli pending` in their own terminal.
         require('./policy-approval.cjs').requestApproval(this.loc.data, meta, config, Date.now(), approvalRule);
-        const message = [askRule ? `AgentGuard ${askRule} requires operator confirmation.` : null, originAsk ? origin.ASK_TEXT : null, sendAsk ? origin.SEND_TEXT : null, once].filter(Boolean).join(' ');
+        const message = [askRule ? `AgentGuard ${askRule} requires operator confirmation.` : null, originAskMessage, sendAsk ? origin.SEND_TEXT : null, once].filter(Boolean).join(' ');
         const held = this.basic(meta, 'block', `approval_required:${approvalRule}`, actor); held.plugin.approvalNeeded = true;
         if (guard.matches.length) { held.plugin.guardPack = guard.matches; held.plugin.guardPackMessage = guard.message; }
         Object.assign(held.plugin, this.originFields(meta.sessionId), untrusted ? {originCategories: untrusted.categories} : {}, send ? {agentSend: {reply, extras: send.extras}} : {});
@@ -1181,7 +1193,7 @@ class Engine {
     if (commandHeld) decision.plugin.approvalNeeded = true;
     if (approvalOutput && decision.action !== 'block') decision.plugin.approvalRuleId = approvalRule;
     this.licenseMetadata(decision, license, mode);
-    const explanation = meta.builtInStop && reason === `built_in:${meta.builtInStop}` ? ` ${BUILT_IN[meta.builtInStop]}` : reason === origin.REASON ? ` ${origin.BLOCK_TEXT}`
+    const explanation = meta.builtInStop && reason === `built_in:${meta.builtInStop}` ? ` ${BUILT_IN[meta.builtInStop]}` : reason === origin.REASON ? ` ${this.originBlockReason(meta)}`
       : reason === 'team_cap_reached' ? ` ${this.teamCapText(team)}` : '';
     // An override attempt is answered in Burn's words, which tell the agent to ask the person.
     const refusedOverride = overrideAttempt !== undefined && reason === overrideAttempt;

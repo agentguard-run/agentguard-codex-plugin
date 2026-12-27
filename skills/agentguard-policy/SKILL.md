@@ -205,15 +205,27 @@ Do not silently hand-edit JSON to bypass these commands.
 ## Strict approval
 
 Claude Code receives its native approval prompt. Codex currently cannot honor
-an ask decision from a PreToolUse hook. AgentGuard holds that call and tells you
-so. You cannot approve it: the approval token is never shown to you, and
-running `approve`, `pending` or any policy-changing command from your shell is
-stopped on every host. Tell the operator which call is waiting and stop there.
-The operator lists held calls with `node runtime/policy-cli.cjs pending` in
-their own terminal, approves one exact call, and asks you to retry it within
-five minutes. The approval covers one matching session, tool, input hash and
-policy; it cannot approve other arguments or a later policy version. Approval
-does not bypass other guard rules or caps.
+an ask decision from a PreToolUse hook: AgentGuard holds the call and prints
+the exact `pending` command for this installation (setting the host data
+variable and naming this installation's full `runtime/policy-cli.cjs` path).
+While a session is marked by another agent's message, every shell, connector
+(MCP), web, browser and computer call waits, as well as calls that move money,
+deploy, delete or launch sub-agents, and the hold says what marked the session.
+When `untrustedOrigin.action` is `block`, Codex refuses the call, says what
+marked the session, and points the operator to `pending` to see how to clear it.
+
+You cannot resolve a hold yourself: hook output never shows the approval token
+or a `clear-origin` command, and running `pending`, `approve`, `clear-origin`
+or any policy-changing command from your shell is stopped on every host. Never
+invent or suggest a `clear-origin` command. Tell the operator which call is
+waiting, point them to the `pending` command in the hold message, and stop
+there. In their own terminal, the operator pastes that `pending` command;
+`pending` prints the exact `approve` command (and, for an origin hold or a
+marked session, the exact `clear-origin` command). To decline, the operator
+does nothing: the call stays refused and the held entry expires. An approval
+lasts five minutes from when the operator runs `approve`, covers one matching
+session, tool, input digest and policy, and does not bypass other guard rules
+or caps.
 
 ## Sync with Solo
 

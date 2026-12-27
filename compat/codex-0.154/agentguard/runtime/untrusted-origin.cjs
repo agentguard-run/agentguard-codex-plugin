@@ -5,8 +5,9 @@
 // host's own session socket (which hosts report as a prompt), or text another
 // hook injects. The model cannot be relied on to tell them apart from the
 // owner's, so the limit sits outside the model: once such a message has
-// entered a session, the session is marked, and calls that move money, deploy,
-// delete, send or launch sub-agents wait for the owner.
+// entered a session, the session is marked, and every shell, connector (MCP),
+// web, browser and computer call waits for the owner, as well as calls that
+// move money, deploy, delete or launch sub-agents.
 //
 // What marks a session: a successful inbound messaging tool, a read of a file
 // another agent sent, a configured marker in a prompt or a tool result (in
@@ -80,7 +81,31 @@ const PEER_TOOL = 'peer_message';
 const TRANSCRIPT_TOOL = 'transcript';
 const ASK_TEXT = 'This request came from another agent\'s message. AgentGuard asks you before it runs.';
 const BLOCK_TEXT = 'This request came from another agent\'s message. AgentGuard does not run it. Send your own message in this session to continue.';
+const CODEX_BLOCK_LEAD = 'This request came from another agent\'s message. AgentGuard does not run it.';
 const SEND_TEXT = 'This message to another agent carries files or a notification, or goes to someone other than the agent that last messaged this session. AgentGuard asks you before it is sent.';
+const FILE_READ_TOOL = /^(?:Read|NotebookRead|read_file|view_file)$/i;
+function describeOriginTool(originTool) {
+  if (typeof originTool !== 'string') return null;
+  if (originTool === PROMPT_TOOL) return 'a prompt';
+  if (originTool === TRANSCRIPT_TOOL) return 'the session transcript';
+  if (originTool === PEER_TOOL) return 'a message from another session';
+  if (FILE_READ_TOOL.test(originTool)) return 'a file another agent sent';
+  const clean = require('./common.cjs').stripControl(originTool).trim();
+  return clean ? `the tool ${clean}` : null;
+}
+function originCauseSentence(originTool) {
+  const cause = describeOriginTool(originTool);
+  return cause ? `The session was marked by ${cause}.` : null;
+}
+function originAskText(originTool) {
+  return [ASK_TEXT, originCauseSentence(originTool)].filter(Boolean).join(' ');
+}
+function originCodexBlockText(originTool, prefix) {
+  const {OWNER_FALLBACK} = require('./common.cjs');
+  // The command comes last with nothing after it: copied to the end of the line, it still runs.
+  const next = prefix ? `To see how to clear the mark, run this in your own terminal: ${prefix} pending` : OWNER_FALLBACK;
+  return [CODEX_BLOCK_LEAD, originCauseSentence(originTool), next].filter(Boolean).join(' ');
+}
 const MAX_PATTERNS = 64;
 const MAX_LABEL = 256;
 const TAIL_BYTES = 262144;
@@ -355,7 +380,18 @@ function cleanEvidence(value) {
   if (plain(value.send)) out.send = {recipient: hex64(value.send.recipient), extras: Array.isArray(value.send.extras) ? SEND_EXTRAS.filter(key => value.send.extras.includes(key)) : []};
   return Object.keys(out).length ? out : null;
 }
-// Every marked session's file on this machine, cleared by the owner's command.
+// Every marked session's file on this machine, counted or cleared by the owner's command.
+function countMarked(data) {
+  const directory = path.join(path.resolve(data), STATE_DIRECTORY);
+  let names = [], count = 0;
+  try { names = fs.readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name)); } catch { return 0; }
+  for (const name of names) {
+    let tainted = true;
+    try { tainted = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')).tainted !== false; } catch { /* Unreadable counts as a mark. */ }
+    if (tainted) count++;
+  }
+  return count;
+}
 function clearFiles(data) {
   const directory = path.join(path.resolve(data), STATE_DIRECTORY);
   let names = [], cleared = 0;
@@ -434,6 +470,7 @@ function hookEvidence(raw, gate, toolName, {data, host, config}) {
 }
 
 module.exports = {CATEGORIES, ACTIONS, FIELDS, DEFAULTS, REASON, SEND_REASON, ORIGIN, PROMPT_TOOL, PEER_TOOL, TRANSCRIPT_TOOL,
-  ASK_TEXT, BLOCK_TEXT, SEND_TEXT, STATE_DIRECTORY, TAIL_BYTES,
-  validate, merge, settings, cleanEvidence, clearFiles, inboundTool, peerSendTool, markerMatch, frameSender, textEvidence, inboundPath, senderLabel, sendShape, matched,
+  ASK_TEXT, BLOCK_TEXT, CODEX_BLOCK_LEAD, SEND_TEXT, STATE_DIRECTORY, TAIL_BYTES,
+  describeOriginTool, originCauseSentence, originAskText, originCodexBlockText,
+  validate, merge, settings, cleanEvidence, countMarked, clearFiles, inboundTool, peerSendTool, markerMatch, frameSender, textEvidence, inboundPath, senderLabel, sendShape, matched,
   tailLines, claudeOrigin, codexMarker, stateFile, readState, writeState, change, promptHook, hookEvidence};

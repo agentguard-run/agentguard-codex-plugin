@@ -229,7 +229,9 @@ test('V3: a line built to make the check slow is answered in well under a hook\'
   // One very long line of names: the words are read in one pass, whatever their number.
   const long = `${'agentguard-burn '.repeat(24000)}why`;
   const longStarted = performance.now();
-  assert.equal(scan(long).burnOverride, undefined);
+  // Read with Burn's own walk (0.7.7 and later), a command past its 200,000-character bound that names Burn gets the
+  // cautious answer, a stated limit; read with the plugin's own scan it does not.
+  assert.equal(scan(long).burnOverride, process.env.AGENTGUARD_TEST_LOCAL_WALK ? 'command' : undefined);
   const longElapsed = performance.now() - longStarted;
   assert.ok(longElapsed < 1000, `24,000 names took ${Math.round(longElapsed)} ms`);
 });

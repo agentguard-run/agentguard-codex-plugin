@@ -8,4 +8,6 @@ This installation uses its supported legacy manifest while preserving the
 canonical package's hook code, skills, assets, registry dependencies, and policy.
 The portable root plugin.json deliberately does not appear in this directory.
 
+Checked against Codex 0.179's hook list on Dec 26, 2026: running `node scripts/setup.cjs` leaves the installed plugin folder unchanged so all six hooks load and stay trusted; a signed-in session was not checked.
+
 Source: https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core-plugins/src/loader.rs#L954

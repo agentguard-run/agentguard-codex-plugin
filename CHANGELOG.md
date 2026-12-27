@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.7.15 (2026-12-26)
+
+- Codex: installing no longer changes the installed plugin folder. Since October 2026 Codex pins hook trust to the contents of that folder and checks them each time a hook runs. The old step, `npm ci` inside the folder, added `node_modules` with two links, and Codex 0.179 then skipped every AgentGuard hook ("failed to fingerprint plugin contents") or refused them ("plugin contents changed; hook approval required"). The new step is `node scripts/setup.cjs` in the installed version folder: it saves the locked dependencies in the plugin data folder, leaves the installed folder as Codex installed it, removes a `node_modules` left there by the old step, and tells you to review `/hooks`. Run it again after every plugin update. `get_status` says when the installed folder holds a `node_modules` folder, a link, or a part it cannot read; it does not compare every file with the release. Claude Code installs are unchanged.
+- A held call can be resolved from the text on the screen. Every Codex hold now ends with one command that runs as pasted from any folder in your own terminal: it names this installation's data folder and the full path of its `policy-cli.cjs`. Before, the text said `node runtime/policy-cli.cjs pending`, which failed outside the plugin folder and read the wrong data folder inside it. `pending` names the folder it read, shows how long each call has been held, and prints the exact approve command; for a hold caused by another agent's message it also says what marked the session and prints the command that clears the mark. To decline, do nothing. Hook output never carries the approval token or a clear command.
+- An approval lasts five minutes from the moment you approve. Before, the five minutes ran from the hold, so a call approved late could not be retried in time.
+- With requests from other agents set to `block`, the Codex refusal no longer says to send your own message (in Codex a prompt never clears the mark); it points to `pending`.
+- The README no longer marks a session that reads it: its examples of the default markers are described in words. The same section now says what is held while a session is marked: every shell, connector, web, browser and computer call, as well as calls that move money, deploy, delete or launch sub-agents.
+- The rule that keeps the agent off the owner commands also catches a script name split by quotes inside a wrapper command.
+- Locked dependencies: Burn 0.7.6 and the Spend SDK 0.22.1 (0.7.14 was locked at Burn 0.7.5 and Spend 0.22.0). This is the lockfile update the 0.7.14 note said would follow; it brings the Spend SDK's faster verification. Because the lockfile changed, run the setup step again after updating (`node scripts/setup.cjs` in Codex; Claude Code installs its dependencies by itself).
+- The quick model switch knows Fable 5.2, Opus 5.6 and Sonnet 5.6 by their full names, so a session on one of them gets the cheaper-model suggestion when plan usage reaches 80%. Before, it got none. The four buttons are unchanged.
+- Where Burn's walk is used, a command that names Burn and holds a part the walk reads only in part (Burn 0.7.7's `opaque` answer) is an override attempt, and changes the install count switch when it mentions telemetry, as Burn's own hook decides. The walk-path test runs the spellings property and the consent tests in their own test run (they had run nothing of their own under the parent's runner, the recheck's B8) and requires their passing count; read with Burn's walk, a command past 200,000 characters that names Burn gets the cautious answer.
+- Where the installed Burn is 0.7.7 or later, the two Burn checks read a shell command with Burn's own walk (`@agentguard-run/burn/shell-walk`): an agent running Burn with `resume`, `shadow` or `calibrate`, and an agent changing Burn's install count switch (`telemetry` with anything but `status`, or a verb the walk cannot read). The final check before Burn 0.7.3 (Nov 27 2026) found the plugin's own reading let the switch change through an invoked alias, a pipe into a shell, `env -S`, a call option written with `=` and a glob verb, and refused text that was only printed (a here string, an array, a function or alias never called, `command -v`, a node one-liner printing a path). Those cases are in `tests/burn-walk-path.test.cjs`, and the existing spellings property and consent tests run again on this path. With an older Burn installed the plugin reads commands as before.
 
 ## 0.7.14 (2026-12-05)
 
@@ -39,6 +50,7 @@
 ## 0.7.9 (2026-12-04)
 
 - The status band shows this machine: `N% memory free` always (macOS and Linux), `swap N GB` when swap is heavy, and `disk N GB free` first when free disk is low. Memory turns yellow at 15% available and red at 10%. The reading comes from Burn 0.7.3 (`readStatusMachine`); the plugin rebuilds it from checked values before the band draws it, and shows nothing extra where the installed Burn is older.
+- Reading status still changes nothing in the plugin's data or in Burn's home: the reading's five-second cache lives in this user's own private folder under the temporary folder.
 - Display only: nothing here denies a launch, signals a process or deletes a file. Free on every plan.
 - Runs Burn `^0.7.3`.
 

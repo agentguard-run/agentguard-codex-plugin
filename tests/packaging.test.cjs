@@ -85,9 +85,9 @@ test('package-local marketplace selects the compatibility plugin and dependencie
   const lock = json('package-lock.json');
   assert.deepEqual(lock.packages[''].dependencies, pkg.dependencies);
   for (const name of Object.keys(pkg.dependencies)) assert.match(lock.packages[`node_modules/${name}`].resolved, /^https:\/\/registry\.npmjs\.org\//);
-  assert.equal(lock.packages['node_modules/@agentguard-run/spend'].version, '0.22.0');
-  assert.equal(lock.packages['node_modules/@agentguard-run/burn'].version, '0.7.5');
-  assert.equal(lock.packages['node_modules/@agentguard-run/burn'].dependencies['@agentguard-run/spend'], '0.22.0');
+  assert.equal(lock.packages['node_modules/@agentguard-run/spend'].version, '0.22.1');
+  assert.equal(lock.packages['node_modules/@agentguard-run/burn'].version, '0.7.6');
+  assert.equal(lock.packages['node_modules/@agentguard-run/burn'].dependencies['@agentguard-run/spend'], '0.22.1');
   // One Spend copy serves the plugin and Burn: no nested copy under Burn.
   assert.equal(lock.packages['node_modules/@agentguard-run/burn/node_modules/@agentguard-run/spend'], undefined);
 });
@@ -96,11 +96,11 @@ test('public README opens with install commands for each host, links the hosted 
   const text = read('README.md');
   const intro = text.split('\n## Details\n')[0];
   const blocks = [...intro.matchAll(/```sh\n([\s\S]*?)\n```/g)].map(match => match[1].split('\n').filter(line => line && !line.startsWith('#')));
-  // Codex and ChatGPT Work do not install Node dependencies, so their block keeps npm ci.
+  // Codex and ChatGPT Work check the installed plugin folder's contents, so setup runs setup.cjs instead of npm ci.
   assert.ok(blocks.some(commands => JSON.stringify(commands) === JSON.stringify([
     'codex plugin marketplace add agentguard-run/agentguard-codex-plugin',
     'codex plugin add agentguard@agentguard',
-    'npm ci',
+    'cd ~/.codex/plugins/cache/agentguard/agentguard/<version> && node scripts/setup.cjs',
   ])), 'the Codex install block keeps its three commands');
   assert.match(intro, /installed plugin root reported by Codex/);
   // The clip lives on the site. Claude's directory holds any non-image binary

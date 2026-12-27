@@ -58,7 +58,7 @@ const schemas = {
   agent_score: { type: 'object', properties: { answers: { type: 'object', description: 'Answers to every questionnaire question keyed by question id: select questions take one of the published option strings, yes/no questions take true or false.' }, consent: { type: 'boolean', description: 'Must be true. Confirms the user agreed, after being shown the answers and the serviceOrigin returned by agent_score_questions, that the five answers are sent to the AgentGuard Score service at that origin.' }, createShare: { type: 'boolean', description: 'Default false. True only when the user separately asked for a hosted report link, which stores the answers and score on the service and is visible to anyone who has the link.' }, openReport: { type: 'boolean', description: 'Only together with createShare: after a successful score, open the finished report in the default browser on this machine. Nothing else is launched.' } }, required: ['answers', 'consent'], additionalProperties: false },
 };
 const descriptions = {
-  get_status: 'Read recorded host, license tier, seat count and limit, seat storage and verification status, expiry, effective mode, shadow reason, daily signed decision totals, fail-open counts and rates for the last hour and since worker start, and the local quiet display preference. License and health reads are offline.',
+  get_status: 'Read recorded host, license tier, seat count and limit, seat storage and verification status, expiry, effective mode, shadow reason, daily signed decision totals, fail-open counts and rates for the last hour and since worker start, the local quiet display preference, and Codex plugin folder hook-trust status. License and health reads are offline.',
   list_decisions: 'Read a bounded page of content-free tool decision summaries from the local ledger.',
   verify_chain: 'Verify every local ledger signature and hash link against the local public verification key; never accesses private keys.',
   verify_machine_record: 'Verify every AgentGuard host chain on this machine together (for example Claude Code and Codex): every row signature and hash link of each chain, and every cross anchor one chain signed about another, which shows a chain deleted, cut back or rewritten after another chain anchored it. Returns ok and a reason, whether every registered chain could be read, per-chain and per-host counts, anchors verified, rows not yet anchored by another chain, and clock warnings. Free, offline and read-only; reads only public keys and ledgers, never private keys, and returns no folder paths.',
@@ -363,6 +363,59 @@ function displayLicense(status) {
     .map(key => [key, status[key]]));
 }
 
+const PLUGIN_WALK_CAP = 5000;
+
+function inspectCodexPluginFolder(pluginRoot, {maxEntries = PLUGIN_WALK_CAP} = {}) {
+  const root = path.resolve(pluginRoot);
+  const cap = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : PLUGIN_WALK_CAP;
+  const command = require('./dependencies.cjs').setupCommand(root);
+  // Each warning names what the person can do about that finding. The setup
+  // script removes a leftover node_modules; it cannot remove anything else.
+  const warnings = {
+    node_modules: `Codex will skip or refuse AgentGuard's hooks because the installed plugin folder holds a node_modules folder. ${command ? `Run ${command}` : 'Run scripts/setup.cjs from the installed plugin folder'}, then review /hooks.`,
+    unsupported_entry: "Codex will skip AgentGuard's hooks because the installed plugin folder holds something that is not a plain file or folder, such as a link. Remove it or reinstall the plugin, then review /hooks.",
+    unreadable: "Codex will skip AgentGuard's hooks because part of the installed plugin folder cannot be read. Fix its permissions or reinstall the plugin, then review /hooks.",
+    capped: 'AgentGuard checked only part of the installed plugin folder because it holds more entries than expected. If Codex reports changed plugin contents, reinstall the plugin, then review /hooks.',
+  };
+  const found = (reason, visited) => ({changed: true, reason, warning: warnings[reason], visited, capped: false});
+  let rootStat;
+  try { rootStat = fs.lstatSync(root); } catch (error) {
+    return error.code === 'ENOENT' ? {changed: false, reason: null, warning: null, visited: 0, capped: false} : found('unreadable', 0);
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return found('unsupported_entry', 0);
+  let visited = 0;
+  const queue = [root];
+  let index = 0;
+  while (index < queue.length) {
+    const current = queue[index++];
+    let names;
+    try { names = fs.readdirSync(current).sort(); } catch { return found('unreadable', visited); }
+    for (const name of names) {
+      if (visited >= cap) return {changed: false, reason: null, warning: warnings.capped, visited, capped: true};
+      visited += 1;
+      const full = path.join(current, name);
+      let stat;
+      try { stat = fs.lstatSync(full); } catch { return found('unreadable', visited); }
+      if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) return found('unsupported_entry', visited);
+      if (stat.isDirectory()) {
+        if (name === 'node_modules') return found('node_modules', visited);
+        queue.push(full);
+      }
+    }
+  }
+  return {changed: false, reason: null, warning: null, visited, capped: false};
+}
+
+function resolveCodexPluginRoot(options = {}, env = process.env) {
+  const context = hostContext(env);
+  const activeHost = options.host || context.host;
+  if (activeHost !== 'codex') return null;
+  if (options.pluginRoot) return path.resolve(options.pluginRoot);
+  if (env.PLUGIN_ROOT) return path.resolve(env.PLUGIN_ROOT);
+  const selfRoot = path.resolve(__dirname, '..');
+  return require('./dependencies.cjs').codexCacheDataDirectory(selfRoot, env) ? selfRoot : null;
+}
+
 function createReader(options = {}) {
   const dataDir = path.resolve(options.dataDir || locations().data);
   const store = new sdk.NdjsonDecisionLogStore(options.tenant || 'ledger', { home: dataDir });
@@ -560,7 +613,12 @@ function createReader(options = {}) {
       // The team's shared caps as the worker cached them: counts and times, read from its file.
       let teamCaps = null;
       try { teamCaps = require('./team-caps-status.cjs').readTeamCapsStatus(dataDir); } catch { teamCaps = null; }
-      return { host, hosts: hostCounts, license: displayLicense(await effectiveStatus(args, tail)), teamCaps, health, integrityEvents, day, timezone: 'UTC', decisions, spendCents, blocks, failOpenEvents, outcomes, totalEntries: tail.rows, ...pendingRecovery(), displayPreferences: {quiet} };
+      const codexRoot = resolveCodexPluginRoot(options);
+      const checkedFolder = codexRoot ? inspectCodexPluginFolder(codexRoot, {maxEntries: options.maxPluginEntries}) : null;
+      const pluginFolder = checkedFolder
+        ? {changed: checkedFolder.changed, ...(checkedFolder.reason ? {reason: checkedFolder.reason} : {}), ...(checkedFolder.capped ? {capped: true} : {}), warning: checkedFolder.warning}
+        : null;
+      return { host, hosts: hostCounts, license: displayLicense(await effectiveStatus(args, tail)), teamCaps, health, integrityEvents, day, timezone: 'UTC', decisions, spendCents, blocks, failOpenEvents, outcomes, totalEntries: tail.rows, ...pendingRecovery(), displayPreferences: {quiet}, ...(pluginFolder ? {pluginFolder} : {}) };
     }
     const from = args.fromSequence || 0;
     const limit = args.limit || 100;
@@ -673,5 +731,5 @@ function startServer(reader = createReader()) {
   return input;
 }
 
-module.exports = { createReader, handleRpc, startServer, TOOLS, resolveScoreOrigin, parseScorePayload, validateEntry };
+module.exports = { createReader, handleRpc, startServer, TOOLS, resolveScoreOrigin, parseScorePayload, validateEntry, inspectCodexPluginFolder, PLUGIN_WALK_CAP };
 if (require.main === module) startServer();

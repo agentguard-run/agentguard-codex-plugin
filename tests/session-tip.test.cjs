@@ -232,7 +232,10 @@ test('without its dependencies, session start shows only the dependencies messag
     assert.equal(child.status, 0, child.stderr);
     return JSON.parse(child.stdout);
   };
-  assert.deepEqual(start('session-b'), {systemMessage: `AgentGuard can't start: its dependencies are missing. Run npm ci in ${copy}, then start a new session.`});
+  const expectedMissing = matrix.isClaude
+    ? `AgentGuard can't start: its dependencies are missing. Run npm ci in ${copy}, then start a new session.`
+    : `AgentGuard can't start: its dependencies are missing. Run node '${copy.replace(/'/g, "'\\''")}/scripts/setup.cjs' in your own terminal, then start a new session.`;
+  assert.deepEqual(start('session-b'), {systemMessage: expectedMissing});
   assert.equal(f.record().state, 'ready', 'the tip waits');
   fs.cpSync(path.join(root, 'node_modules'), path.join(copy, 'node_modules'), {recursive: true, verbatimSymlinks: true});
   assert.deepEqual(start('session-c'), {systemMessage: LINE});

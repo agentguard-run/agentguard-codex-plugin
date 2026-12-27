@@ -41,6 +41,33 @@ function ask(reason) { return { hookSpecificOutput: { hookEventName: 'PreToolUse
 function identifier(value, fallback = 'unknown') {
   return typeof value === 'string' && /^[A-Za-z0-9_.:@/-]{1,256}$/.test(value) ? value : fallback;
 }
+const OWNER_FALLBACK = "In your own terminal, run policy-cli.cjs pending from this plugin's runtime folder with this session's data folder.";
+// Control characters, line separators and text direction overrides: a path that holds one is never printed as a command.
+const CONTROL_CHAR = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const ESCAPE_SEQUENCES = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|\x1b[\x20-\x2f]*[\x30-\x7e]/g;
+function stripControl(value) {
+  return String(value ?? '').replace(ESCAPE_SEQUENCES, '').replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, '');
+}
+function shellQuote(value) {
+  if (typeof value !== 'string' || CONTROL_CHAR.test(value)) return null;
+  return `'${value.split("'").join(`'\\''`)}'`;
+}
+// The prefix an operator pastes in their own terminal to run policy-cli against
+// this exact installation and data folder. When a path holds a control
+// character, returns null so callers print OWNER_FALLBACK instead of a command.
+function ownerCommandPrefix(options = {}) {
+  const env = options.env ?? process.env;
+  const rawData = options.data ?? hostContext(env).data ?? path.join(os.homedir(), '.agentguard', 'codex-plugin');
+  const rawCli = options.cliPath ?? path.join(__dirname, 'policy-cli.cjs');
+  if (typeof rawData !== 'string' || typeof rawCli !== 'string' || CONTROL_CHAR.test(rawData) || CONTROL_CHAR.test(rawCli)) return null;
+  const quotedData = shellQuote(path.resolve(rawData)), quotedCli = shellQuote(path.resolve(rawCli));
+  if (!quotedData || !quotedCli) return null;
+  const host = options.host ?? (env.PLUGIN_DATA === '' && env.CLAUDE_PLUGIN_DATA ? 'claude-code' : hostContext(env).host);
+  // PLUGIN_DATA wins over CLAUDE_PLUGIN_DATA in hostContext, so a Claude Code
+  // prefix clears any exported PLUGIN_DATA in the operator's shell.
+  const assign = host === 'claude-code' ? `PLUGIN_DATA= CLAUDE_PLUGIN_DATA=${quotedData}` : `PLUGIN_DATA=${quotedData}`;
+  return `${assign} node ${quotedCli}`;
+}
 function outcomeSuccess(raw, toolName) {
   if (hostContext().host === 'claude-code' && raw.hook_event_name === 'PostToolUseFailure') return false;
   const response = raw.tool_response;
@@ -369,6 +396,6 @@ function runBurnHook(burn, gateway, meta, transcriptPath, options = {}) {
   }
   return warnings.some(Boolean) ? {systemMessage: warnings.filter(Boolean).join('\n')} : {};
 }
-module.exports = { locations, allow, deny, stopDeny, ask, metadata, identifier, spoolFailure, writeWorkerPid, SPAWN, WORKING_FIELDS, takeWorking,
+module.exports = { locations, allow, deny, stopDeny, ask, metadata, identifier, OWNER_FALLBACK, stripControl, shellQuote, ownerCommandPrefix, spoolFailure, writeWorkerPid, SPAWN, WORKING_FIELDS, takeWorking,
   hostContext, normalizeHookOutput, outcomeFlow, outcomeSuccess, minimumCapability, matchingExternalBurn, standaloneBurnCommand, runBurnHook,
   claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors, CURSOR_SAVE_MS, CURSOR_SAVE_EVENTS };

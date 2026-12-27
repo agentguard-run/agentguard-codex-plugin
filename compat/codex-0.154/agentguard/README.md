@@ -28,8 +28,10 @@ Claude Code installs the plugin's dependencies by itself. If AgentGuard says its
 codex plugin marketplace add agentguard-run/agentguard-codex-plugin
 codex plugin add agentguard@agentguard
 # In the installed plugin root reported by Codex:
-npm ci
+cd ~/.codex/plugins/cache/agentguard/agentguard/<version> && node scripts/setup.cjs
 ```
+
+`scripts/setup.cjs` saves the plugin's dependencies in the Codex plugin data folder and leaves the installed plugin folder untouched, because Codex checks the installed folder's contents each time a hook runs.
 
 ## FAQ
 
@@ -306,8 +308,9 @@ In Claude Code, the two commands under
 Claude Code installs locked npm dependencies for cached marketplace plugins
 with lifecycle scripts disabled, and the plugin loads them from its own
 `node_modules`. In Codex and ChatGPT Work, change into the installed plugin
-root after adding the plugin and run `npm ci` to provision the locked registry
-dependencies.
+version folder after adding the plugin and run `node scripts/setup.cjs` to
+save the locked registry dependencies in the plugin's persistent data folder
+without changing the installed plugin folder.
 
 The plugin depends on published `@agentguard-run/spend ^0.22.0` and
 `@agentguard-run/burn ^0.7.5`. It uses no sibling links. Burn's lockfile
@@ -315,28 +318,35 @@ entries include an optional native canvas package for each platform; npm
 installs only the one this machine runs, and the dependency check accepts the
 others as absent while still checking any that are present. Codex's Git
 marketplace installation does not install Node dependencies automatically, so
-its explicit `npm ci` step provisions this package and its persistent
-dependency copy. Local-directory Claude marketplaces do not install those
+its explicit `node scripts/setup.cjs` step provisions the persistent
+dependency copy in the plugin data directory and leaves the installed plugin
+folder unchanged, because Codex checks the installed folder's contents each
+time a hook runs. Local-directory Claude marketplaces do not install those
 dependencies either. When the dependencies are missing, session start says so
-and names the plugin folder to run `npm ci` in.
+and names `node scripts/setup.cjs` in Codex (or `npm ci` in the plugin folder
+in Claude Code).
 Dependency setup may access npm; the hooks make no network requests.
 
-Keep npm lifecycle scripts enabled for the Codex step. In a Codex cache installation,
-the postinstall script also provisions the locked dependencies in the plugin's
-persistent data directory. Codex 0.154 can replace its installation cache when
-a session starts; the runtime uses this persistent copy if the cache no longer
-contains dependencies. A changed lockfile requires running `npm ci` again.
+Codex 0.154 can replace its installation cache when
+a session starts; the runtime uses this persistent copy in the plugin's data
+directory, which survives cache refreshes. A plugin update or changed lockfile
+requires running `node scripts/setup.cjs` again.
 Source checkouts keep their usual local dependencies. For a managed or custom
 installation, set `PLUGIN_DATA` to the runtime's private data directory when
-provisioning. No dependency downloads happen during a tool call.
+provisioning with `node scripts/setup.cjs`. No dependency downloads happen
+during a tool call.
 
 #### Codex hook trust
 
 Start a new session, open **`/hooks`**, inspect the session startup and end
 commands, both pre-tool gates, the post-tool receipt command and the prompt
 hook, and trust their definitions. Installing or
-enabling the plugin does not perform this review. Trust is pinned to each
-definition's current hash, so changed definitions require review again.
+enabling the plugin does not perform this review. Codex pins trust to the hook
+definition and to the contents of the installed plugin folder; a plugin update
+or any change inside that folder needs review again in `/hooks`. If Codex says
+"plugin contents changed; hook approval required" or `/hooks` shows the hooks
+as modified or missing, run `node scripts/setup.cjs` in the installed plugin
+folder and review `/hooks` again.
 User hooks can take precedence over conflicting plugin decisions, and other
 matching hooks run alongside these hooks.
 
@@ -1027,13 +1037,13 @@ The agent cannot lift a STOP itself. While Burn enforces, the plugin refuses an 
 
 Agent messaging networks such as Reason Network now put another agent's message into a running Claude Code or Codex session: through an MCP inbox, as a frame posted into Claude Code's own session socket (which Claude Code reports as a prompt and can use to wake an idle session), as text their own Codex hooks add to a prompt, a tool result or a stop, or as a notice appended to every tool result. The model cannot reliably tell those words from yours, and a sentence asking it to be careful is not a limit. AgentGuard keeps the limit outside the model.
 
-Once another agent's message has entered a session, AgentGuard marks the session. While it is marked, calls that move money, deploy, delete, send or launch sub-agents wait for your yes. Claude Code shows its own permission prompt with "This request came from another agent's message. AgentGuard asks you before it runs." Codex has no prompt, so the call is refused and held until you approve that exact call in your own terminal with `node runtime/policy-cli.cjs pending` and then `approve <token>`.
+Once another agent's message has entered a session, AgentGuard marks the session. While it is marked, every shell, connector (MCP), web, browser and computer call waits for your yes, as well as calls that move money, deploy, delete or launch sub-agents. Each hold says what marked the session. Claude Code shows its own permission prompt. Codex has no prompt, so the call is refused and held: the hold message prints the exact `pending` command for that installation (with its data folder and full `runtime/policy-cli.cjs` path) to paste into your own terminal. Running `pending` lists each held call and prints the exact `approve` and `clear-origin` commands. An approval lasts five minutes from when you run `approve`. To decline, do nothing: the call stays refused and the held entry expires.
 
 **What marks a session**
 
 - A successful call to a tool in `inboundTools`: by default Reason Network's `check_inbox`, `send_message` and `list_team` (whose output carries teammates' own words), its Hermes tools (`reason_network_*`), and any MCP tool named `check_inbox`, `read_inbox`, `get_messages`, `read_messages`, `receive_message`, `receive_messages` or `send_message`.
 - A read of a file another agent sent, under a path in `inboundPaths` (by default `~/.reason/network/inbox/`), by a file tool or a shell command.
-- A prompt or a tool result that matches one of `inboundMarkers`. The defaults are Reason Network's frame tag `<reason-message from="` or `<reason-approval from="` (Reason Network rewrites look-alike tags inside message bodies, so a body cannot forge one), its reply line `From <name>'s agent. Reply if useful`, and its unread notice `[Reason Network] 2 unread messages`. Markers are tested in memory, unanchored; only whether one matched is kept.
+- A prompt or a tool result that matches one of `inboundMarkers`. The defaults match three Reason Network shapes: an opening `reason-message` or `reason-approval` tag carrying a `from` attribute (Reason Network rewrites look-alike tags inside message bodies, so a body cannot forge one), the sender line naming whose agent sent the message and inviting a reply if useful, and the bracketed Reason Network notice reporting an unread message count. Markers are tested in memory, unanchored; only whether one matched is kept.
 - In Claude Code, a newer transcript entry whose origin is another session (`origin.kind` `peer`, not one of the session's own sub-agents). AgentGuard reads only the structural origin fields of user entries from the tail of the transcript, never their text.
 - In Codex, a marker in the newest part of the session transcript. Codex runs hooks side by side, so text another tool's hook adds to a prompt, a tool result or a stop is invisible to AgentGuard's hooks; before each gated call AgentGuard reads the transcript's tail (a fixed 256 KB, in memory) and keeps only the time of the newest match. Text older than that window is not seen.
 
@@ -1041,7 +1051,7 @@ Once another agent's message has entered a session, AgentGuard marks the session
 
 - In Claude Code, your next prompt clears the mark when the transcript's newest prompt entry says `origin.kind` `human`, is newer than the mark, and is not the prompt that carried a marker. If that field is missing or cannot be read, the mark stays.
 - On both hosts, when you approve a call AgentGuard held because of the mark (Claude Code's prompt, or `approve <token>` in Codex) and it runs, you are back and the mark clears. An agent network's own `ask_user` answer never counts: AgentGuard sees only its result text, which it cannot verify.
-- On both hosts, `node runtime/policy-cli.cjs clear-origin <session-id>` (the session id is in `pending`) or `clear-origin all`, in your own terminal. The agent cannot run it. In Codex this or an approval is the only way: Codex records no origin for a prompt.
+- On both hosts, the `clear-origin <session-id>` or `clear-origin all` command that `pending` prints for your installation, run in your own terminal. Hook output never carries a `clear-origin` command or an approval token, and the agent cannot run `policy-cli.cjs`. In Codex this or an approval is the only way to clear a mark: Codex records no origin for a prompt, and when `action` is `block` the Codex refusal points you to `pending` to copy the `clear-origin` command.
 
 **Sending to other agents.** Reason Network's Codex setup approves every one of its tools without asking, so AgentGuard is the only gate on `send_message`, whose `files` option can send repository files. A plain text reply to the agent that last messaged the session runs, marked or not. A message with `files` or `notify`, or to any other recipient, waits for your yes (`peerSendTools`). Only the names of the keys it uses are recorded.
 

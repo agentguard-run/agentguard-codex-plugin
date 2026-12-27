@@ -234,6 +234,25 @@ function burnVerbs(list) {
   }
   return verbs;
 }
+// Burn's reading of a shell command (Burn 0.7.7 and later, @agentguard-run/burn/shell-walk): every place it runs
+// Burn and with what verb, read the way the shell runs it. Where the installed Burn has it, it decides both Burn
+// checks below (an override verb, and the install count switch), and the raw-text patterns and the word walk are not
+// used for them: the final check before 0.7.3 (Nov 27 2026, F3 and F5) found them refusing text that was only printed
+// and missing aliases, pipes into a shell, env -S, call options written with = and glob verbs. With an older Burn
+// they stay as they were. Loaded once.
+let shellWalkLoaded;
+function shellWalk() {
+  if (shellWalkLoaded !== undefined) return shellWalkLoaded;
+  try {
+    const walk = require('./dependencies.cjs').loadDependency('@agentguard-run/burn/shell-walk');
+    shellWalkLoaded = walk && typeof walk.burnInvocations === 'function' && typeof walk.mayRun === 'function' ? walk : null;
+  } catch { shellWalkLoaded = null; }
+  return shellWalkLoaded;
+}
+// `agentguard-burn telemetry status` only reads the choice; on and off change it.
+const telemetryStatus = invocation => invocation.verb === 'telemetry' && !invocation.pattern && invocation.args.length === 1 && invocation.args[0] === 'status';
+// A list of words handed over with no quoting, written back as shell text the walk reads as those words.
+const shellWords = list => list.map(word => `'${String(word).replace(/'/g, `'\\''`)}'`).join(' ');
 // Burn's own check, loaded only when the input names Burn at all: the plugin's
 // scan above covers it, and this keeps the two in step as Burn adds forms.
 function burnLibraryAttempt(tool, input) {
@@ -416,6 +435,20 @@ function categories(tool, input, options) {
   const override = kind => { burnOverride ??= kind; };
   const lines = commands.map(text => boundedLines(text, ctx));
   let exempt = false, policyInspection = false;
+  const walker = SHELL.test(tool) ? shellWalk() : null;
+  const listWords = new Set(SHELL.test(tool) && input && typeof input === 'object' ? [input.command, input.cmd, input.script].filter(Array.isArray).flat() : []);
+  // Burn's walk over one command's text: a lifting verb is an override, and the install count switch (on, off, or a
+  // verb it cannot read) is the person's. Input it could not read whole that names Burn gets the cautious answer.
+  const readBurn = text => {
+    let read;
+    try { read = walker.burnInvocations(text); } catch { read = {invocations: [], incomplete: true}; }
+    // Burn named, and a part the walk models only in part (a shell, eval, a variable written by read, a descriptor,
+    // arithmetic, Burn's name handed to another program): the cautious answer, as Burn's own hook gives.
+    const named = BURN_MENTION.test(text) || read.named === true;
+    const opaque = named && Array.isArray(read.opaque) && read.opaque.length > 0;
+    if (read.invocations.some(invocation => [...BURN_VERBS].some(verb => walker.mayRun(invocation, verb))) || (read.incomplete && named) || opaque) override('command');
+    if (!exempt && (read.invocations.some(invocation => walker.mayRun(invocation, 'telemetry') && !telemetryStatus(invocation)) || ((read.incomplete || opaque) && named && /telemetry/i.test(text)))) stop('policy_cli');
+  };
   try {
     let parsed = [];
     // The tokenizer reports a parse it could not finish through `parsing`
@@ -430,14 +463,16 @@ function categories(tool, input, options) {
     // variable, a policy module or a node one-liner that mentions them, named
     // anywhere in the command, is enough.
     for (const [index, text] of commands.entries()) {
-      const plain = unescape(text);
+      const plain = unescape(text), bare = unquoted(text);
       if (!policyInspection && (STATE_VARIABLES.test(plain) || configuredRoots().some(root => plain.includes(root)) || /\/(?:policy-approvals|org-policy(?:-status)?\.json|policy\.json)\b/.test(plain) && ctx.roots().some(root => plain.includes(root)))) stop('plugin_state');
-      if (!exempt && MODULE_REFERENCE.test(plain)) stop('policy_cli');
-      if (!exempt && BURN_TELEMETRY.test(plain)) stop('policy_cli');
-      if (!exempt && !policyInspection && MODULE_MENTION.test(plain) && lines[index].some(line => { const list = tokens(line).map(token => path.basename(token)); return ordered(list, is(/^node(?:\.exe)?$/i), is(/^(?:-e|--eval|-p|--print|-)$/)); })) stop('policy_cli');
-      if (BURN_OVERRIDE_TEXT.test(plain) || BURN_STATE_TEXT.test(plain) || burnFilesConfigured().some(file => plain.includes(file))) override('command');
-      if (lines[index].some(line => BURN_OVERRIDE_UNQUOTED.test(unquoted(line)))) override('command');
-      if (BURN_CODE.test(plain) && BURN_CODE_OVERRIDE.test(plain) && lines[index].some(line => { const list = tokens(line).map(token => path.basename(token)); return ordered(list, is(/^node(?:\.exe)?$/i), is(/^(?:-e|--eval|-p|--print|-)$/)); })) override('command');
+      if (!exempt && (MODULE_REFERENCE.test(plain) || MODULE_REFERENCE.test(bare))) stop('policy_cli');
+      if (!walker && !exempt && BURN_TELEMETRY.test(plain)) stop('policy_cli');
+      if (!exempt && !policyInspection && (MODULE_MENTION.test(plain) || MODULE_MENTION.test(bare)) && lines[index].some(line => { const list = tokens(unquoted(line)).map(token => path.basename(token)); return ordered(list, is(/^node(?:\.exe)?$/i), is(/^(?:-e|--eval|-p|--print|-)$/)); })) stop('policy_cli');
+      if ((!walker && BURN_OVERRIDE_TEXT.test(plain)) || BURN_STATE_TEXT.test(plain) || burnFilesConfigured().some(file => plain.includes(file))) override('command');
+      if (!walker && lines[index].some(line => BURN_OVERRIDE_UNQUOTED.test(unquoted(line)))) override('command');
+      if (!walker && BURN_CODE.test(plain) && BURN_CODE_OVERRIDE.test(plain) && lines[index].some(line => { const list = tokens(line).map(token => path.basename(token)); return ordered(list, is(/^node(?:\.exe)?$/i), is(/^(?:-e|--eval|-p|--print|-)$/)); })) override('command');
+      // A word of a command given as a list is one argument, not a command: the list is read whole below.
+      if (walker && !listWords.has(text)) readBurn(text);
     }
     if (ctx.incomplete) for (const list of lines) rawCategories(list, found);
     if (WRITE.test(tool) && !(typeof input?.command === 'string' && input.command === 'view')) {
@@ -475,7 +510,16 @@ function categories(tool, input, options) {
     // Each distinct string is read once, and the total is bounded like the rest
     // of the scan: past the bound the scan is incomplete, never silently short.
     const burnStrings = new Set(); let burnRead = 0;
-    const burnAttempt = (words, depth) => burnVerbs(words).some(verb => BURN_VERBS.has(verb)) || words.some(value => {
+    // Burn's install count switch is the person's choice too, read through the same walk: launchers, the record
+    // option's file, command strings handed to a shell or to npx -c (Nov 27 2026, the release check).
+    // A quoted string is run as a command only as the -c string of a shell or a package runner (npx -c, npm exec
+    // -c) or the words of eval; anywhere else (printf, echo) it is data for the telemetry check.
+    const runsString = (words, index) => {
+      const names = words.slice(0, index).map(value => path.basename(value).toLowerCase());
+      if (names[0] === 'eval') return true;
+      return /^(?:-[a-z]*c[a-z]*|--call)$/.test(words[index - 1] ?? '') && names.some(name => /^(?:sh|bash|zsh|dash|ksh|ash|mksh|npx|pnpx|bunx|npm|pnpm|yarn|bun)$/.test(name));
+    };
+    const burnAttempt = (words, depth, executable = true) => { const verbs = burnVerbs(words); if (executable && !exempt && verbs.includes('telemetry')) stop('policy_cli'); return verbs.some(verb => BURN_VERBS.has(verb)) || words.some((value, index) => {
       if (!/\s/.test(value) || !BURN_MENTION.test(unquoted(value)) || burnStrings.has(value)) return false;
       // The tokenizer stops at the same depth of commands inside commands.
       if (depth >= 8 || (burnRead += value.length) > MAX_SCAN_CHARS * 16) { ctx.incomplete = true; return false; }
@@ -483,12 +527,15 @@ function categories(tool, input, options) {
       // Its text first, as the raw text of the whole command is read: one layer of quoting is gone by now. A
       // line of it longer than the scan's bound was already recorded as incomplete where the whole text was read.
       if (value.split('\n').some(line => BURN_OVERRIDE_UNQUOTED.test(unquoted(line.slice(0, LINE_CAP))))) return true;
-      try { return segments(value, 0, {incomplete: false}).some(item => burnAttempt(item.words.map(unescape), depth + 1)); } catch { return false; }
-    });
+      const runs = executable && runsString(words, index);
+      try { return segments(value, 0, {incomplete: false}).some(item => burnAttempt(item.words.map(unescape), depth + 1, runs)); } catch { return false; }
+    }); };
     // A shell tool that takes its command as a list of words hands them over
     // with no quoting at all: the list is the command's words as they stand.
     if (SHELL.test(tool)) for (const value of [input?.command, input?.cmd, input?.script]) {
-      if (Array.isArray(value) && value.every(item => typeof item === 'string') && burnAttempt(value, 0)) override('command');
+      if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) continue;
+      if (walker) readBurn(shellWords(value));
+      else if (burnAttempt(value, 0)) override('command');
     }
     let examined = 0;
     while (work.length) {
@@ -527,11 +574,15 @@ function categories(tool, input, options) {
         if (verdict.cli && !exempt) stop('policy_cli');
         if (verdict.burn) override('command');
       }
-      if (burnAttempt(list, 0)) override('command');
+      if (!walker && burnAttempt(list, 0)) override('command');
       list = unwrap(list);
       // A Burn verb the shell fills in later ($verb, a substitution) is not trusted either.
-      const verb = list.length ? burnVerb(list) : null;
+      const verb = !walker && list.length ? burnVerb(list) : null;
       if (verb !== null && (BURN_VERBS.has(verb) || /[$`]/.test(verb))) override('command');
+      // Burn's install count switch is the person's choice in any spelling the parse reads: quoted, under the
+      // scoped package name, after a launcher. The raw-text check above sees only the plain form (Nov 27 2026,
+      // after an outside review).
+      if (verb === 'telemetry' && !exempt) stop('policy_cli');
       if (list.length) {
         const name = path.basename(list[0]).toLowerCase().replace(/@[^@]+$/, '');
         if (name === 'eval') nested(list.slice(1).join(' '));

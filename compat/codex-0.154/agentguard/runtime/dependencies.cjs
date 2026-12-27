@@ -33,8 +33,33 @@ function dependencyInfo(root = pluginRoot) {
   return {root, lockBytes, lockDigest: createHash('sha256').update(lockBytes).digest('hex'), dependencies, packages};
 }
 
-function durableDataDirectory(root = pluginRoot) {
-  const data = require('./common.cjs').hostContext().data;
+// Quoted for /bin/sh, or null when the value holds a control character, a line
+// separator or a text direction override: such a path is never printed as a command.
+const UNPRINTABLE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+function shellQuote(value) {
+  if (typeof value !== 'string' || UNPRINTABLE.test(value)) return null;
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+// The setup command for this installation, or plain words when its path cannot be printed safely.
+function setupCommand(root) {
+  const quoted = shellQuote(path.join(root, 'scripts', 'setup.cjs'));
+  return quoted ? `node ${quoted}` : null;
+}
+
+function codexCacheDataDirectory(root = pluginRoot, env = process.env) {
+  if (require('./common.cjs').hostContext(env).host !== 'codex') return null;
+  try {
+    const derived = require('./mcp-legacy.cjs').legacyDataDirectory(root);
+    const home = path.dirname(path.dirname(path.dirname(derived)));
+    if (path.basename(home) === '.claude') return null;
+    return path.resolve(derived);
+  } catch {
+    return null;
+  }
+}
+
+function durableDataDirectory(root = pluginRoot, env = process.env) {
+  const data = require('./common.cjs').hostContext(env).data;
   if (data) return path.resolve(data);
   return require('./mcp-legacy.cjs').legacyDataDirectory(root);
 }
@@ -82,7 +107,7 @@ function validateProvision(directory, info) {
 }
 
 function loadDependency(name) {
-  if (!allowed.has(name) && name !== '@agentguard-run/burn/tool-names') throw new Error('Unsupported AgentGuard dependency.');
+  if (!allowed.has(name) && name !== '@agentguard-run/burn/tool-names' && name !== '@agentguard-run/burn/shell-walk') throw new Error('Unsupported AgentGuard dependency.');
   if (cache.has(name)) return cache.get(name);
   const info = dependencyInfo();
   const local = path.join(info.root, 'node_modules');
@@ -98,14 +123,32 @@ function loadDependency(name) {
 // Session start shows this instead of its usual lines when the engine cannot
 // load its locked dependencies, which is when every tool hook fails open with
 // an internal error. It loads exactly what the worker loads, writes nothing,
-// and names the folder where npm ci installs them.
-function missingDependenciesNotice() {
+// and names the host's setup command.
+function missingDependenciesNotice(options = {}) {
+  const env = options.env ?? process.env;
+  const context = require('./common.cjs').hostContext(env);
+  const host = options.host ?? context.host;
+  const targetRoot = path.resolve(options.root ?? pluginRoot);
   try {
-    for (const name of allowed) loadDependency(name);
+    if (!options.root && !options.env) {
+      for (const name of allowed) loadDependency(name);
+    } else {
+      const info = dependencyInfo(targetRoot);
+      const local = path.join(info.root, 'node_modules');
+      const resolver = fs.existsSync(local) ? validateModules(local, info)
+        : validateProvision(path.join(durableDataDirectory(info.root, env), 'dependencies', info.lockDigest), info);
+      for (const name of allowed) resolver(name);
+    }
     return null;
   } catch {
-    return `AgentGuard can't start: its dependencies are missing. Run npm ci in ${pluginRoot}, then start a new session.`;
+    if (host === 'claude-code') {
+      return `AgentGuard can't start: its dependencies are missing. Run npm ci in ${targetRoot}, then start a new session.`;
+    }
+    const command = setupCommand(targetRoot);
+    return command
+      ? `AgentGuard can't start: its dependencies are missing. Run ${command} in your own terminal, then start a new session.`
+      : "AgentGuard can't start: its dependencies are missing. Run scripts/setup.cjs from the installed plugin folder in your own terminal, then start a new session.";
   }
 }
 
-module.exports = {loadDependency, durableDataDirectory, dependencyInfo, validateModules, validateProvision, missingDependenciesNotice};
+module.exports = {loadDependency, durableDataDirectory, codexCacheDataDirectory, shellQuote, setupCommand, dependencyInfo, validateModules, validateProvision, missingDependenciesNotice};

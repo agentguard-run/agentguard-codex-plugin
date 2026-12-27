@@ -10,9 +10,9 @@ const DEFAULTS = [
 // Only recognized models participate in the suggestion ladder. A custom id
 // can be selected by the person, but its price is never guessed from its name.
 const GROUPS = [
-  ['fable', 'claude-fable-5', 'claude-fable-5-1'],
-  ['opus', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-4-8'],
-  ['sonnet', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-4-6'],
+  ['fable', 'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2'],
+  ['opus', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6', 'claude-opus-4-8'],
+  ['sonnet', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-sonnet-4-6'],
   ['haiku', 'claude-haiku-4-5-20251001', 'claude-haiku-4-5', 'claude-haiku-5-5'],
 ]
 const group = id => GROUPS.findIndex(names => names.includes(String(id).replace(/\[1m\]$/, '')))

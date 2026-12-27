@@ -526,3 +526,14 @@ test('Claude Code registers both switch events; the Codex hooks leave them out',
   assert.equal(codex.PreModelSwitch, undefined);
   assert.equal(codex.PostModelSwitch, undefined);
 });
+
+test('a session on any current Claude model is offered the next cheaper one, and an unknown name is offered nothing', async () => {
+  const {quickModels, nextCheaperQuickModel} = await import('../live/quick-models.mjs');
+  const rows = quickModels('');
+  const next = {'claude-fable-5-2': 'opus', 'claude-opus-5-6': 'sonnet', 'claude-opus-5-5': 'sonnet', 'claude-sonnet-5-6': 'claude-haiku-5-5', 'claude-sonnet-5-5': 'claude-haiku-5-5'};
+  for (const [model, cheaper] of Object.entries(next)) {
+    assert.equal(nextCheaperQuickModel(model, rows), cheaper, model);
+    assert.equal(nextCheaperQuickModel(`${model}[1m]`, rows), cheaper, `${model}[1m]`);
+  }
+  for (const model of ['claude-haiku-5-5', 'claude-opus-5-6-custom', 'claude-opus-9', '', null]) assert.equal(nextCheaperQuickModel(model, rows), null, String(model));
+});

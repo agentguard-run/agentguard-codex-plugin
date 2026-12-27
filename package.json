@@ -1,6 +1,6 @@
 {
   "name": "@agentguard-run/codex-plugin",
-  "version": "0.7.14",
+  "version": "0.7.15",
   "description": "Stops a runaway burst of sub-agents until you allow it and shows where your Claude Code or Codex tokens went. Runs on your machine.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "commonjs",
@@ -42,6 +42,7 @@
     "scripts/print-trust-state.cjs",
     "scripts/probe-hooks.cjs",
     "scripts/provision-dependencies.cjs",
+    "scripts/setup.cjs",
     "compat",
     "!compat/codex-0.154/agentguard/runtime/receipt-format",
     ".agents/plugins/marketplace.json",
