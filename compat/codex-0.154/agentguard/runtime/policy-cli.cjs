@@ -123,17 +123,26 @@ async function run(argv, options = {}) {
     const id = args[0] === 'all' ? 'all' : identifier(args[0], null);
     if (!id) throw new Error('Use clear-origin <session-id> or clear-origin all. pending shows the session id of a held call.');
     const origin = require('./untrusted-origin.cjs');
-    const none = `No marked session to clear in ${displayData}.\n${OTHER_FOLDER_LINE}`;
+    const noneMessage = () => {
+      if (id !== 'all') {
+        const marked = origin.countMarked(data);
+        if (marked > 0) {
+          const noun = marked === 1 ? 'marked session exists' : 'marked sessions exist';
+          return `No marked session matched that id in ${displayData} (${marked} ${noun} there). Check the id with pending, or use clear-origin all.`;
+        }
+      }
+      return `No marked session to clear in ${displayData}.\n${OTHER_FOLDER_LINE}`;
+    };
     if (!require('./client.cjs').workerReady(locations(data)) && !options.request) {
       // No worker is running: clear the files it reads when it starts.
       let cleared = 0;
       if (id === 'all') cleared = origin.clearFiles(data);
       else if (origin.readState(data, id).tainted) { origin.writeState(data, id, {tainted: false, since: new Date().toISOString()}); cleared = 1; }
-      return cleared ? `Cleared ${cleared} marked session${cleared === 1 ? '' : 's'} in ${displayData}. Calls run as usual until another agent's message arrives.` : none;
+      return cleared ? `Cleared ${cleared} marked session${cleared === 1 ? '' : 's'} in ${displayData}. Calls run as usual until another agent's message arrives.` : noneMessage();
     }
     const result = await (options.request ?? require('./client.cjs').request)({control: 'origin-clear', sessionId: id}, {data, startWorker: false, timeoutMs: 4000});
     if (result.error || typeof result.cleared !== 'number') throw new Error(result.error ?? 'Clear unavailable. The mark is unchanged.');
-    return result.cleared ? `Cleared ${result.cleared} marked session${result.cleared === 1 ? '' : 's'} in ${displayData}. Calls run as usual until another agent's message arrives.` : none;
+    return result.cleared ? `Cleared ${result.cleared} marked session${result.cleared === 1 ? '' : 's'} in ${displayData}. Calls run as usual until another agent's message arrives.` : noneMessage();
   }
   if (command === 'approve' && args.length === 1) {
     require('./policy-approval.cjs').approve(data, args[0], options.now);
@@ -145,7 +154,7 @@ async function run(argv, options = {}) {
     const marked = origin.countMarked(data);
     const markedLines = [`Marked sessions in ${displayData}: ${marked}.`];
     if (marked > 0) markedLines.push(prefix ? `Clear all marks: ${prefix} clear-origin all` : 'In your own terminal, run policy-cli.cjs clear-origin all from this plugin\'s runtime folder with this session\'s data folder.');
-    if (!list.length) return [`No held calls in ${displayData}.`, OTHER_FOLDER_LINE, ...markedLines].join('\n');
+    if (!list.length) return [`No held calls in ${displayData}.`, OTHER_FOLDER_LINE, 'Held calls expire after five minutes; ask the agent to retry if yours expired.', ...markedLines].join('\n');
     const entries = list.flatMap(item => {
       const rule = stripControl(item.ruleId ?? 'unknown') || 'unknown';
       const tool = stripControl(item.toolName ?? 'unknown') || 'unknown';
@@ -158,8 +167,11 @@ async function run(argv, options = {}) {
           : `  In your own terminal, run policy-cli.cjs approve ${item.token} from this plugin's runtime folder with this session's data folder.`,
         '  To decline, do nothing: the call stays refused and this entry expires.',
       ];
-      if (item.ruleId === origin.REASON) {
-        const state = cleanSession ? origin.readState(data, cleanSession) : null;
+      const state = cleanSession && cleanSession !== 'all' && identifier(cleanSession, null) ? origin.readState(data, cleanSession) : null;
+      if (item.ruleId === origin.REASON && state && !state.tainted) {
+        // The mark was cleared after this call was held: nothing is left to clear, and a retry is no longer held for it.
+        out.push('  The mark on this session is already cleared. Ask the agent to retry the call; this entry expires by itself.');
+      } else if (item.ruleId === origin.REASON || state?.tainted) {
         const cause = state?.tainted ? origin.originCauseSentence(state.originTool) : null;
         if (cause) out.push(`  ${cause}`);
         const quotedSession = cleanSession !== 'all' && identifier(cleanSession, null) ? shellQuote(cleanSession) : null;

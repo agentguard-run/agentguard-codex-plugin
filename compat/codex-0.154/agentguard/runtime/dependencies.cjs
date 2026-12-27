@@ -7,6 +7,7 @@ const {createHash} = require('node:crypto');
 const {createRequire} = require('node:module');
 const pluginRoot = path.resolve(__dirname, '..');
 const allowed = new Set(['@agentguard-run/spend', '@agentguard-run/burn']);
+const resolverCache = new Map();
 const cache = new Map();
 
 function dependencyInfo(root = pluginRoot) {
@@ -40,18 +41,45 @@ function shellQuote(value) {
   if (typeof value !== 'string' || UNPRINTABLE.test(value)) return null;
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
-// The setup command for this installation, or plain words when its path cannot be printed safely.
-function setupCommand(root) {
-  const quoted = shellQuote(path.join(root, 'scripts', 'setup.cjs'));
-  return quoted ? `node ${quoted}` : null;
+function sameDirectory(a, b) {
+  if (!a || !b) return false;
+  const ra = path.resolve(a), rb = path.resolve(b);
+  if (ra === rb) return true;
+  try { return fs.realpathSync(ra) === fs.realpathSync(rb); } catch { return false; }
+}
+function isClaudePluginRoot(root = pluginRoot) {
+  const resolved = path.resolve(root);
+  return fs.existsSync(path.join(resolved, '.claude-plugin')) && !fs.existsSync(path.join(resolved, '.codex-plugin'));
+}
+// The setup command for this installation, or null when a path cannot be printed safely.
+// Includes PLUGIN_DATA when the active data folder differs from the Codex cache layout.
+function setupCommand(root, options = {}) {
+  if (typeof root !== 'string' || UNPRINTABLE.test(root)) return null;
+  const resolvedRoot = path.resolve(root);
+  const quotedScript = shellQuote(path.join(resolvedRoot, 'scripts', 'setup.cjs'));
+  if (!quotedScript) return null;
+  const data = options.data;
+  if (data) {
+    if (typeof data !== 'string' || UNPRINTABLE.test(data)) return null;
+    const resolvedData = path.resolve(data);
+    const derived = codexCacheDataDirectory(resolvedRoot, options.env ?? process.env);
+    if (!derived || !sameDirectory(resolvedData, derived)) {
+      const quotedData = shellQuote(resolvedData);
+      if (!quotedData) return null;
+      return `PLUGIN_DATA=${quotedData} node ${quotedScript}`;
+    }
+  }
+  return `node ${quotedScript}`;
 }
 
 function codexCacheDataDirectory(root = pluginRoot, env = process.env) {
   if (require('./common.cjs').hostContext(env).host !== 'codex') return null;
+  if (isClaudePluginRoot(root)) return null;
   try {
     const derived = require('./mcp-legacy.cjs').legacyDataDirectory(root);
     const home = path.dirname(path.dirname(path.dirname(derived)));
     if (path.basename(home) === '.claude') return null;
+    if (env.CLAUDE_CONFIG_DIR && sameDirectory(home, env.CLAUDE_CONFIG_DIR)) return null;
     return path.resolve(derived);
   } catch {
     return null;
@@ -106,17 +134,36 @@ function validateProvision(directory, info) {
   return validateModules(path.join(directory, 'node_modules'), info);
 }
 
-function loadDependency(name) {
-  if (!allowed.has(name) && name !== '@agentguard-run/burn/tool-names' && name !== '@agentguard-run/burn/shell-walk') throw new Error('Unsupported AgentGuard dependency.');
-  if (cache.has(name)) return cache.get(name);
-  const info = dependencyInfo();
+function resolverKey(root, env) {
+  const resolvedRoot = path.resolve(root);
+  let dataKey = '';
+  try { dataKey = durableDataDirectory(resolvedRoot, env); } catch { dataKey = ''; }
+  return `${resolvedRoot}\0${dataKey}`;
+}
+
+function validatedResolver(root = pluginRoot, env = process.env) {
+  const resolvedRoot = path.resolve(root);
+  const key = resolverKey(resolvedRoot, env);
+  if (resolverCache.has(key)) return resolverCache.get(key);
+  const info = dependencyInfo(resolvedRoot);
   const local = path.join(info.root, 'node_modules');
   // A present but broken local installation is an error, not permission to
   // silently load a different package from an ancestor or global NODE_PATH.
   const resolver = fs.existsSync(local) ? validateModules(local, info)
-    : validateProvision(path.join(durableDataDirectory(), 'dependencies', info.lockDigest), info);
+    : validateProvision(path.join(durableDataDirectory(info.root, env), 'dependencies', info.lockDigest), info);
+  resolverCache.set(key, resolver);
+  return resolver;
+}
+
+function loadDependency(name, options = {}) {
+  if (!allowed.has(name) && name !== '@agentguard-run/burn/tool-names' && name !== '@agentguard-run/burn/shell-walk') throw new Error('Unsupported AgentGuard dependency.');
+  const targetRoot = path.resolve(options.root ?? pluginRoot);
+  const env = options.env ?? process.env;
+  const moduleKey = `${resolverKey(targetRoot, env)}\0${name}`;
+  if (cache.has(moduleKey)) return cache.get(moduleKey);
+  const resolver = validatedResolver(targetRoot, env);
   const result = resolver(name);
-  cache.set(name, result);
+  cache.set(moduleKey, result);
   return result;
 }
 
@@ -128,7 +175,8 @@ function missingDependenciesNotice(options = {}) {
   const env = options.env ?? process.env;
   const context = require('./common.cjs').hostContext(env);
   const host = options.host ?? context.host;
-  const targetRoot = path.resolve(options.root ?? pluginRoot);
+  const rawRoot = options.root ?? pluginRoot;
+  const targetRoot = path.resolve(rawRoot);
   try {
     if (!options.root && !options.env) {
       for (const name of allowed) loadDependency(name);
@@ -144,11 +192,11 @@ function missingDependenciesNotice(options = {}) {
     if (host === 'claude-code') {
       return `AgentGuard can't start: its dependencies are missing. Run npm ci in ${targetRoot}, then start a new session.`;
     }
-    const command = setupCommand(targetRoot);
+    const command = setupCommand(rawRoot, {data: context.data, env});
     return command
       ? `AgentGuard can't start: its dependencies are missing. Run ${command} in your own terminal, then start a new session.`
       : "AgentGuard can't start: its dependencies are missing. Run scripts/setup.cjs from the installed plugin folder in your own terminal, then start a new session.";
   }
 }
 
-module.exports = {loadDependency, durableDataDirectory, codexCacheDataDirectory, shellQuote, setupCommand, dependencyInfo, validateModules, validateProvision, missingDependenciesNotice};
+module.exports = {loadDependency, durableDataDirectory, codexCacheDataDirectory, isClaudePluginRoot, sameDirectory, shellQuote, setupCommand, dependencyInfo, validateModules, validateProvision, missingDependenciesNotice};

@@ -15,7 +15,7 @@ const binding = (meta, config) => hashPolicy({sessionId: meta.sessionId, toolNam
   ...(meta.launch ? {callerId: meta.launch.callerId, depth: meta.launch.depth} : {}), policy: config});
 function directory(data) { return path.join(data, 'policy-approvals'); }
 function ticketFile(data, token) {
-  if (!/^[a-f0-9]{32}$/.test(token ?? '')) throw new Error('Invalid approval token.');
+  if (!/^[a-f0-9]{32}$/.test(token ?? '')) throw new Error('Invalid approval token. Run pending to copy the exact approve command.');
   return path.join(directory(data), token + '.json');
 }
 function read(file) { return JSON.parse(require('./client.cjs').readPrivate(file, 2048)); }
@@ -39,9 +39,22 @@ function requestApproval(data, meta, config, now = Date.now(), ruleId = null) {
   return token;
 }
 function approve(data, token, now = Date.now()) {
-  const file = ticketFile(data, token), value = read(file);
-  if (value.expires < now || value.approved) throw new Error('Approval expired or already granted.');
-  require('./client.cjs').writeMessage(file, {...value, approved: true, expires: now + 300000});
+  const file = ticketFile(data, token);
+  const displayData = require('./common.cjs').stripControl(path.resolve(data));
+  let value;
+  try { value = read(file); } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`No held call matches that token in ${displayData} (it may have already been used, expired, or belong to another data folder). Run pending from the hold message to see current held calls.`);
+    }
+    throw new Error(`Could not read that held call in ${displayData}. Run pending from the hold message to see current held calls.`);
+  }
+  if (value.expires < now) throw new Error('That held call expired. Ask the agent to retry it, then run pending again.');
+  if (value.approved) throw new Error('That call is already approved. Ask the agent to retry it within five minutes.');
+  try {
+    require('./client.cjs').writeMessage(file, {...value, approved: true, expires: now + 300000});
+  } catch {
+    throw new Error(`Could not save that approval in ${displayData}. Check permissions on that folder and try again.`);
+  }
 }
 function pending(data, now = Date.now()) {
   let files;
@@ -72,7 +85,9 @@ function consume(data, meta, config, now = Date.now()) {
       if (value.expires < now) { fs.unlinkSync(file); continue; }
       if (!value.approved || value.binding !== binding(meta, config)) continue;
       // Only the one worker consumes tickets. Retire before admitting the call.
-      fs.unlinkSync(file); return true;
+      // The caller learns when the hold was requested: an approval given before a session was marked
+      // is not the owner's answer to that mark.
+      fs.unlinkSync(file); return {created: Number.isFinite(value.created) ? value.created : null};
     } catch { /* Invalid tickets cannot grant permission. */ }
   }
   return false;

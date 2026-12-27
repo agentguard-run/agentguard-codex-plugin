@@ -91,7 +91,8 @@ function describeOriginTool(originTool) {
   if (originTool === PEER_TOOL) return 'a message from another session';
   if (FILE_READ_TOOL.test(originTool)) return 'a file another agent sent';
   const clean = require('./common.cjs').stripControl(originTool).trim();
-  return clean ? `the tool ${clean}` : null;
+  if (!clean) return null;
+  return `the tool ${clean.length > 80 ? clean.slice(0, 77) + '...' : clean}`;
 }
 function originCauseSentence(originTool) {
   const cause = describeOriginTool(originTool);
@@ -104,6 +105,14 @@ function originCodexBlockText(originTool, prefix) {
   const {OWNER_FALLBACK} = require('./common.cjs');
   // The command comes last with nothing after it: copied to the end of the line, it still runs.
   const next = prefix ? `To see how to clear the mark, run this in your own terminal: ${prefix} pending` : OWNER_FALLBACK;
+  return [CODEX_BLOCK_LEAD, originCauseSentence(originTool), next].filter(Boolean).join(' ');
+}
+function originClaudeBlockText(originTool, prefix) {
+  const {OWNER_FALLBACK} = require('./common.cjs');
+  // The command comes last with nothing after it: copied to the end of the line, it still runs.
+  const next = prefix
+    ? `Send your own message in this session to continue, or see how to clear the mark in your own terminal: ${prefix} pending`
+    : `Send your own message in this session to continue. ${OWNER_FALLBACK}`;
   return [CODEX_BLOCK_LEAD, originCauseSentence(originTool), next].filter(Boolean).join(' ');
 }
 const MAX_PATTERNS = 64;
@@ -471,6 +480,6 @@ function hookEvidence(raw, gate, toolName, {data, host, config}) {
 
 module.exports = {CATEGORIES, ACTIONS, FIELDS, DEFAULTS, REASON, SEND_REASON, ORIGIN, PROMPT_TOOL, PEER_TOOL, TRANSCRIPT_TOOL,
   ASK_TEXT, BLOCK_TEXT, CODEX_BLOCK_LEAD, SEND_TEXT, STATE_DIRECTORY, TAIL_BYTES,
-  describeOriginTool, originCauseSentence, originAskText, originCodexBlockText,
+  describeOriginTool, originCauseSentence, originAskText, originCodexBlockText, originClaudeBlockText,
   validate, merge, settings, cleanEvidence, countMarked, clearFiles, inboundTool, peerSendTool, markerMatch, frameSender, textEvidence, inboundPath, senderLabel, sendShape, matched,
   tailLines, claudeOrigin, codexMarker, stateFile, readState, writeState, change, promptHook, hookEvidence};

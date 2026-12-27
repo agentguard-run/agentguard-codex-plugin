@@ -45,6 +45,9 @@ const governs = meta => meta.gate === 'spend' ? !SPAWN.has(meta.toolName) : meta
 const matches = (patterns, name) => (patterns ?? []).some(pattern => new RegExp(pattern, 'i').test(name));
 const CHARGE_FOLD = 2048;
 const BUILT_IN = {plugin_state: 'AgentGuard protects its own policy, approval and worker files.', policy_cli: 'Policy changes and approvals belong to the operator, in the operator\'s own terminal.'};
+function askRuleLead(ruleId) {
+  return ruleId === 'network' ? 'AgentGuard network (shell and connector calls) requires your approval.' : `AgentGuard ${ruleId} requires your approval.`;
+}
 const burnHome = () => process.env.AGENTGUARD_HOME || path.join(os.homedir(), '.agentguard');
 // What the agent is told when it tries to lift a Burn STOP itself. Claude Code
 // gets Burn's own words (a command typed with ! runs in the person's shell and
@@ -182,7 +185,7 @@ class Engine {
     return state.tainted ? {origin: origin.ORIGIN, delegation_entry_hash: state.delegationEntryHash ?? null} : {};
   }
   commandPrefix(meta) { return ownerCommandPrefix({data: this.loc.data, host: meta.host}); }
-  holdInstruction(meta, allowOnceLead = false) {
+  holdInstruction(meta) {
     const prefix = this.commandPrefix(meta);
     if (!prefix) return OWNER_FALLBACK;
     // The command comes last with nothing after it: copied to the end of the line, it still runs.
@@ -190,7 +193,8 @@ class Engine {
   }
   originAskReason(sessionId) { return origin.originAskText(this.originState(sessionId).originTool); }
   originBlockReason(meta) {
-    return meta.host === 'claude-code' ? origin.BLOCK_TEXT : origin.originCodexBlockText(this.originState(meta.sessionId).originTool, this.commandPrefix(meta));
+    const tool = this.originState(meta.sessionId).originTool, prefix = this.commandPrefix(meta);
+    return meta.host === 'claude-code' ? origin.originClaudeBlockText(tool, prefix) : origin.originCodexBlockText(tool, prefix);
   }
   // The configured categories this call falls in while the session is marked,
   // or null when the mark, the setting or the call leaves nothing to hold.
@@ -830,10 +834,12 @@ class Engine {
       // A launch held for the person's answer is evaluated again, never replayed as a denial.
       const launchRecheck = previous?.plugin.launch && (previous.plugin.launch.maxDepth !== null || previous.plugin.launch.modelDecision !== 'off');
       if (previous && !launchRecheck && !meta.pageGuard && !previous.plugin.approvalNeeded && previous.plugin.asked !== true) {
-        if (previous.action !== 'block') return {output: {...(previous.plugin.approvalRuleId ? {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: previous.plugin.approvalRuleId === origin.REASON ? this.originAskReason(meta.sessionId) : `AgentGuard ${previous.plugin.approvalRuleId} requires your approval for this call. Allow this one call in the permission prompt.`}} : allow()), ...(previous.plugin.guardPackMessage ? {systemMessage: previous.plugin.guardPackMessage} : {})}};
+        if (previous.action !== 'block') return {output: {...(previous.plugin.approvalRuleId ? {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: previous.plugin.approvalRuleId === origin.REASON ? this.originAskReason(meta.sessionId) : `${askRuleLead(previous.plugin.approvalRuleId)} Allow this one call in the permission prompt.`}} : allow()), ...(previous.plugin.guardPackMessage ? {systemMessage: previous.plugin.guardPackMessage} : {})}};
         // A prior denial must not survive a switch to shadow mode.
         const {mode} = this.context(meta);
-        if (mode === 'enforce') return {output: /^burn_override:/.test(previous.plugin.reasonCode ?? '') ? stopDeny(overrideRefusal(meta.host)) : deny(previous.reasons.join('; ') + (previous.plugin.reasonCode === origin.REASON ? ` ${this.originBlockReason(meta)}` : ''))};
+        if (mode === 'enforce') return {output: /^burn_override:/.test(previous.plugin.reasonCode ?? '') ? stopDeny(overrideRefusal(meta.host))
+          : previous.plugin.reasonCode === origin.REASON ? deny(this.originBlockReason(meta))
+          : deny(previous.reasons.join('; '))};
       }
       if (meta.gate === 'burn') return await this.burn(meta, message.transcriptPath, message.workingDirectory, transient);
       return await this.spend(meta, transient);
@@ -1100,7 +1106,8 @@ class Engine {
     const reply = Boolean(send && !send.extras.length && send.recipient && send.recipient === this.lastPeers.get(meta.sessionId));
     if (reply) untrusted = null;
     const sendHold = Boolean(send && !reply);
-    if ((untrusted?.action === 'block' || sendHold && this.originState(meta.sessionId).tainted && origin.settings(config).action === 'block') && mode === 'enforce') reason ||= origin.REASON;
+    const originBlocks = (untrusted?.action === 'block' || sendHold && this.originState(meta.sessionId).tainted && origin.settings(config).action === 'block') && mode === 'enforce';
+    if (originBlocks) reason ||= origin.REASON;
     let decision;
     const caps = [...(config.caps ?? []), ...(session.caps ?? []).map(cap => ({ ...cap, selector: { ...cap.selector, sessionId: meta.sessionId } }))]
       .map(cap => ({ ...cap, action: cap.action ?? 'block' }));
@@ -1114,8 +1121,8 @@ class Engine {
     const team = await this.teamGate(meta, unitCostCents);
     if (team.block) reason ||= 'team_cap_reached';
     let approvalOutput, commandHeld = false, approvedOnce = false;
-    const once = this.holdInstruction(meta, true);
-    if (command?.action === 'block' && command.allowOnce && reason === `command_rule:${command.id}` && mode === 'enforce') {
+    const once = this.holdInstruction(meta);
+    if (command?.action === 'block' && command.allowOnce && reason === `command_rule:${command.id}` && mode === 'enforce' && !originBlocks) {
       approvedOnce = require('./policy-approval.cjs').consume(this.loc.data, meta, config);
       if (approvedOnce) reason = undefined;
       else { require('./policy-approval.cjs').requestApproval(this.loc.data, meta, config, Date.now(), command.id); commandHeld = true; }
@@ -1124,15 +1131,19 @@ class Engine {
     const originAsk = untrusted?.action === 'ask', sendAsk = sendHold && reason !== origin.REASON;
     const originAskMessage = originAsk ? this.originAskReason(meta.sessionId) : null;
     const approvalRule = askRule ?? (originAsk ? origin.REASON : sendAsk ? origin.SEND_REASON : null);
-    let approvedByOwner = false;
+    // The owner's yes answers the mark only if the hold was requested while the session was marked. An approval
+    // given before another agent's message arrived lets that one call run and leaves the mark in place.
+    const markedSince = Date.parse(this.originState(meta.sessionId).since);
+    let approvedByOwner = Boolean(approvedOnce) && Boolean(untrusted || sendHold)
+      && Number.isFinite(approvedOnce.created) && Number.isFinite(markedSince) && approvedOnce.created >= markedSince;
     if (!reason && approvalRule && mode === 'enforce' && !approvedOnce) {
       if (meta.host === 'claude-code') approvalOutput = {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason:
-        [askRule ? `AgentGuard ${askRule} requires your approval for this call. Allow this one call in the permission prompt.` : null, originAskMessage, sendAsk ? origin.SEND_TEXT : null].filter(Boolean).join(' ')}};
+        [askRule ? `${askRuleLead(askRule)} Allow this one call in the permission prompt.` : null, originAskMessage, sendAsk ? origin.SEND_TEXT : null].filter(Boolean).join(' ')}};
       else if (!require('./policy-approval.cjs').consume(this.loc.data, meta, config)) {
         // The token never reaches the model or the ledger. The operator lists
         // held calls with `policy-cli pending` in their own terminal.
         require('./policy-approval.cjs').requestApproval(this.loc.data, meta, config, Date.now(), approvalRule);
-        const message = [askRule ? `AgentGuard ${askRule} requires operator confirmation.` : null, originAskMessage, sendAsk ? origin.SEND_TEXT : null, once].filter(Boolean).join(' ');
+        const message = [askRule ? askRuleLead(askRule) : null, originAskMessage, sendAsk ? origin.SEND_TEXT : null, once].filter(Boolean).join(' ');
         const held = this.basic(meta, 'block', `approval_required:${approvalRule}`, actor); held.plugin.approvalNeeded = true;
         if (guard.matches.length) { held.plugin.guardPack = guard.matches; held.plugin.guardPackMessage = guard.message; }
         Object.assign(held.plugin, this.originFields(meta.sessionId), untrusted ? {originCategories: untrusted.categories} : {}, send ? {agentSend: {reply, extras: send.extras}} : {});
@@ -1193,11 +1204,16 @@ class Engine {
     if (commandHeld) decision.plugin.approvalNeeded = true;
     if (approvalOutput && decision.action !== 'block') decision.plugin.approvalRuleId = approvalRule;
     this.licenseMetadata(decision, license, mode);
-    const explanation = meta.builtInStop && reason === `built_in:${meta.builtInStop}` ? ` ${BUILT_IN[meta.builtInStop]}` : reason === origin.REASON ? ` ${this.originBlockReason(meta)}`
+    const explanation = meta.builtInStop && reason === `built_in:${meta.builtInStop}` ? ` ${BUILT_IN[meta.builtInStop]}`
       : reason === 'team_cap_reached' ? ` ${this.teamCapText(team)}` : '';
     // An override attempt is answered in Burn's words, which tell the agent to ask the person.
     const refusedOverride = overrideAttempt !== undefined && reason === overrideAttempt;
-    const refusal = () => refusedOverride ? stopDeny(overrideRefusal(meta.host)) : deny(decision.reasons.join('; ') + explanation + (commandHeld ? ' ' + once : ''));
+    const refusal = () => refusedOverride ? stopDeny(overrideRefusal(meta.host))
+      : commandHeld ? deny([`AgentGuard rule ${command.id} stopped this call.`, untrusted ? origin.originCauseSentence(this.originState(meta.sessionId).originTool) : null, once].filter(Boolean).join(' '))
+      : reason === origin.REASON ? deny(this.originBlockReason(meta))
+      // Another rule refused the call in a session that also refuses requests from another agent's message
+      // (action block): say so and where to look, so the person is not left with a bare rule id.
+      : deny(decision.reasons.join('; ') + explanation + (originBlocks ? ` ${this.originBlockReason(meta)}` : ''));
     if (decision.action === 'block') this.computedBlocks.set(`spend:${callKey(meta)}`, {decision, output: refusal(), license: {...license, mode}});
     await this.append(decision); this.computedBlocks.delete(`spend:${callKey(meta)}`);
     if (decision.action !== 'block' && unitCostCents) this.addCharge(actor, unitCostCents);

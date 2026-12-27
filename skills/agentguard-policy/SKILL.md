@@ -124,20 +124,32 @@ is counted on its own. Solo and Free ignore the field and send nothing.
 
 ## Customize with commands
 
-Use `runtime/policy-cli.cjs`, not hand-edited JSON, for the supported changes.
-Resolve the current host paths first. Keep the explicit host environment
-assignments shown in activation when running the policy CLI, including the
-Claude session ID. Replace only `runtime/activate.cjs` with
-`runtime/policy-cli.cjs` and its arguments. Do not send a license key as an argument.
+Policy changes, approvals, `quiet`, `push`, `benchmark` and `clear-origin`
+belong to the operator in their own terminal: running any of them from your
+shell is stopped on every host, and any command with a variable assignment,
+quoting or wrapper around `runtime/policy-cli.cjs` is stopped too. From your
+shell, you may run only the exact bare `show` or `explain <rule-id>` command
+(the same Node binary, the path to `runtime/policy-cli.cjs`, and `show` or
+`explain <rule-id>`, with no variable assignment, quoting or wrapper).
 
-1. Run `show` to explain the effective policy and whether it is local or synced.
+For any policy change, do not run `runtime/policy-cli.cjs` yourself and do
+not hand-edit `policy.json`. Instead:
+
+1. Resolve the current host's installed plugin root and plugin data folder
+   first. Never guess a data directory.
 2. Map the operator's request to one command below. Patterns are JavaScript
    regular expressions matched against shell command text, not tool names.
    Quote them as literal shell arguments. Never interpolate untrusted text.
-3. Read the printed before and after diff. Each write is validated and atomic.
-   The license key and unrelated local settings are preserved.
-4. Run `show` again and use `get_status` for the actual host session before
-   claiming that a rule is enforced. With Solo, changes remain local until push.
+3. Give the operator the full command to run in their own terminal, setting
+   `PLUGIN_DATA='<data folder>'` in Codex or
+   `PLUGIN_DATA= CLAUDE_PLUGIN_DATA='<data folder>'` in Claude Code before
+   `node '<plugin root>/runtime/policy-cli.cjs' <command>`. Do not send a
+   license key as an argument.
+4. Once the operator has run it (it validates atomically, prints a before and
+   after diff, and preserves the license key and unrelated local settings),
+   use `get_status` for the actual host session before claiming that a rule
+   is enforced. With Solo, changes remain local until the operator runs `push`
+   in their own terminal.
 
 - Usual defaults: `preset solo-dev`.
 - Careful destructive work: `preset careful`.
@@ -172,8 +184,10 @@ The careful preset blocks force pushes, recognized deploy commands and rm
 outside the workspace, with a $15 daily cap. Strict sets a $5 daily cap and
 asks for network, deploy and package publish. Because a shell or connector
 can open the network without declaring it, strict asks for every shell and
-connector call. The exact packaged local show, explain, quiet and approval helper
-remain usable. It also retains the force push and outside-workspace rm blocks.
+connector call. Only the exact bare `show` and `explain` commands (run by the same Node
+binary with no quoting, assignment or wrapper) remain usable from the agent's
+shell; `quiet`, `pending`, `approve`, `clear-origin` and all policy-changing
+commands belong to the operator in their own terminal. It also retains the force push and outside-workspace rm blocks.
 Both presets enable `inbox-reset-codes`; solo-dev leaves it off.
 
 Website retains careful's cap and deletion and force push blocks, asks before
@@ -183,8 +197,9 @@ change. Its internal link removal threshold defaults to three. It checks edit
 and write tools, not shell rewrites. Files over 2 MB are skipped with a notice;
 reconstruction errors fail open with a recorded event. The human removal list
 stays in the hook; signed records contain counts only. Codex holds an edit until
-the operator uses `pending` and `approve <token>` in their own terminal. Approval
-is one-use, expires in five minutes and also binds the file's before state.
+the operator uses `pending` and `approve <token>` in their own terminal. An
+approval lasts five minutes from when you approve, is one-use, and also binds
+the file's before state.
 The agent cannot approve itself. See the README for scanning limits.
 
 Last matching command rule wins within its layer. An allow cannot weaken

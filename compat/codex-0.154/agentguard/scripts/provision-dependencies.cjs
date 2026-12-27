@@ -53,11 +53,11 @@ function finalizeProvision(temporary, destination, info) {
 // After npm ci inside a Codex cache installation. The setup script removes the
 // node_modules folder only when it is working on Codex's own data folder for
 // this installation, so the notice promises that only then.
-function codexCacheNotice(targetRoot, data) {
-  const {setupCommand, codexCacheDataDirectory: derivedFor} = require('../runtime/dependencies.cjs');
+function codexCacheNotice(targetRoot, data, env = {}) {
+  const {setupCommand, codexCacheDataDirectory: derivedFor, sameDirectory} = require('../runtime/dependencies.cjs');
   const command = setupCommand(targetRoot);
-  const derived = derivedFor(targetRoot, {});
-  if (command && derived && path.resolve(data) === path.resolve(derived)) {
+  const derived = derivedFor(targetRoot, env);
+  if (command && derived && sameDirectory(data, derived)) {
     return `Codex checks this folder against the copy you trusted. Run this now; it removes the node_modules folder npm just created here, so your hooks stay trusted: ${command}\n`;
   }
   return 'Codex checks this folder against the copy you trusted. Delete the node_modules folder npm just created here, then review /hooks in Codex.\n';
@@ -86,7 +86,7 @@ function provision(options = {}) {
   if (fs.existsSync(destination)) {
     validateProvision(destination, info);
     stdout.write(`AgentGuard durable dependencies already provisioned (${info.lockDigest.slice(0, 12)}).\n`);
-    if (inCodexCache) stdout.write(codexCacheNotice(targetRoot, data));
+    if (inCodexCache) stdout.write(codexCacheNotice(targetRoot, data, env));
     return;
   }
   const temporary = path.join(directory, `.provision-${randomUUID()}`);
@@ -96,7 +96,7 @@ function provision(options = {}) {
     writeManifests(temporary, info);
     finalizeProvision(temporary, destination, info);
     stdout.write(`AgentGuard durable dependencies provisioned (${info.lockDigest.slice(0, 12)}).\n`);
-    if (inCodexCache) stdout.write(codexCacheNotice(targetRoot, data));
+    if (inCodexCache) stdout.write(codexCacheNotice(targetRoot, data, env));
   } finally { fs.rmSync(temporary, {recursive: true, force: true}); }
 }
 

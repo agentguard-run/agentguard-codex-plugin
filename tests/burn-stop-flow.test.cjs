@@ -262,7 +262,7 @@ test('the preset hint is a command the person can paste, and the first-run line 
   t.after(() => fs.rmSync(home, {recursive: true, force: true}));
   assert.equal(moments.presetHint({root: '/plugins/agentguard 1', data: '/data/agentguard', host: 'claude-code'}),
     'AgentGuard presets: solo-dev, careful and strict. No key or network is needed. Apply one by typing: ! CLAUDE_PLUGIN_DATA="/data/agentguard" node "/plugins/agentguard 1/runtime/policy-cli.cjs" preset careful');
-  assert.match(moments.presetHint({root: '/plugins/a', data: '/data/b', host: 'codex'}), /: ! PLUGIN_DATA="\/data\/b" node "\/plugins\/a\/runtime\/policy-cli\.cjs" preset careful$/);
+  assert.match(moments.presetHint({root: '/plugins/a', data: '/data/b', host: 'codex'}), /Apply one in your own terminal: PLUGIN_DATA='\/data\/b' node '\/plugins\/a\/runtime\/policy-cli\.cjs' preset careful$/);
   assert.match(moments.presetHint({root: "/tmp/it's $HOME", data: '/d', host: 'claude-code'}), / node '\/tmp\/it'\\''s \$HOME\/runtime\/policy-cli\.cjs' preset careful$/);
   assert.equal(moments.firstRun({host: 'claude-code', enforcing: false, home}), null);
   assert.equal(moments.firstRun({host: 'claude-code', home}), moments.FIRST_RUN_LINE, 'A shadow startup does not use up the line.');
@@ -275,4 +275,22 @@ test('the preset hint is a command the person can paste, and the first-run line 
   t.after(() => fs.rmSync(codex, {recursive: true, force: true}));
   assert.equal(moments.firstRun({host: 'codex', home: codex}), moments.FIRST_RUN_CODEX_LINE);
   for (const line of [moments.FIRST_RUN_LINE, moments.FIRST_RUN_CODEX_LINE]) assert.doesNotMatch(line, /[\u2013\u2014]|--/);
+});
+
+test('Codex first-run line and preset hint omit !, name your own terminal, and fall back safely on control characters', () => {
+  assert.doesNotMatch(moments.FIRST_RUN_CODEX_LINE, /!/);
+  assert.match(moments.FIRST_RUN_CODEX_LINE, /in your own terminal: npx agentguard-burn why$/);
+  const codexHint = moments.presetHint({root: "/plugins/team O'Connor", data: '/data/my folder', host: 'codex'});
+  assert.doesNotMatch(codexHint, /!/);
+  assert.equal(codexHint, "AgentGuard presets: solo-dev, careful and strict. No key or network is needed. Apply one in your own terminal: PLUGIN_DATA='/data/my folder' node '/plugins/team O'\\''Connor/runtime/policy-cli.cjs' preset careful");
+  const noDataHint = moments.presetHint({root: '/plugins/a', data: undefined, host: 'codex'});
+  assert.equal(noDataHint, "AgentGuard presets: solo-dev, careful and strict. No key or network is needed. Apply one in your own terminal: node '/plugins/a/runtime/policy-cli.cjs' preset careful");
+  for (const bad of ['/tmp/bad\npath', '/tmp/bad\x1b[31mpath', '/tmp/bad\u202epath']) {
+    const fallbackData = moments.presetHint({root: '/plugins/a', data: bad, host: 'codex'});
+    assert.doesNotMatch(fallbackData, /PLUGIN_DATA=|node '/);
+    assert.match(fallbackData, /In your own terminal, run policy-cli\.cjs preset careful/);
+    const fallbackRoot = moments.presetHint({root: bad, data: '/data/b', host: 'codex'});
+    assert.doesNotMatch(fallbackRoot, /PLUGIN_DATA=|node '/);
+    assert.match(fallbackRoot, /In your own terminal, run policy-cli\.cjs preset careful/);
+  }
 });

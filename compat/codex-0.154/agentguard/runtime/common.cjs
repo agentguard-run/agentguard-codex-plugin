@@ -29,7 +29,7 @@ function writeWorkerPid(lock, pid) {
   fs.writeFileSync(temporary, String(pid), { flag: 'wx', mode: 0o600 });
   fs.renameSync(temporary, lock);
 }
-function deny(reason) { return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason.replace(/[\r\n]+/g, ' ').slice(0, 700) } }; }
+function deny(reason) { return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason.replace(/[\r\n]+/g, ' ').slice(0, 2000) } }; }
 // Burn's own words (the STOP box, the override refusal) keep their lines: they
 // are rendered by Burn from counts, never from policy or tool text, and the box
 // is longer than one ordinary reason. Still bounded.

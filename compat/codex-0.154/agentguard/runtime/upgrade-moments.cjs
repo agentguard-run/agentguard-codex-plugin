@@ -13,7 +13,7 @@ const SCORE_LINE = 'Free AgentGuard Score: if your agent moves money, five quest
 // "Your sessions stay on this machine" holds for every tier: a paid license
 // check leaves the machine, but no session content ever does.
 const FIRST_RUN_LINE = 'AgentGuard is on. If a session passes 15 sub-agents in 15 active minutes, 40 in 120, or 5B tokens, the next launch waits for your yes. Your sessions stay on this machine. See where a session went: ! npx agentguard-burn why';
-const FIRST_RUN_CODEX_LINE = 'AgentGuard is on. If a session passes 15 sub-agents in 15 active minutes, 40 in 120, or 5B tokens, the next launch is refused until you allow it. Your sessions stay on this machine. See where a session went: ! npx agentguard-burn why';
+const FIRST_RUN_CODEX_LINE = 'AgentGuard is on. If a session passes 15 sub-agents in 15 active minutes, 40 in 120, or 5B tokens, the next launch is refused until you allow it. Your sessions stay on this machine. See where a session went in your own terminal: npx agentguard-burn why';
 // One announcement per plugin version. A version without an entry announces
 // nothing and burns no claim, so a stale line can never ship with a new version.
 const WHATS_NEW = {
@@ -84,12 +84,20 @@ function firstRun({host, enforcing = true, ...options} = {}) {
 function shellPath(value) {
   return /^[A-Za-z0-9_@%+=:,./ -]+$/.test(value) ? `"${value}"` : `'${value.replace(/'/g, `'\\''`)}'`;
 }
-// The preset hint names a command the person can paste. ! runs it in their own
-// shell, which does not carry the plugin's data variable, so the command names
-// the data directory the hooks use along with the plugin's absolute path.
+// The preset hint names a command the person can paste. In Claude Code, ! runs
+// it in their own shell; in Codex, they run it in their own terminal without !.
 function presetHint({root, data, host}) {
-  const variable = data ? `${host === 'claude-code' ? 'CLAUDE_PLUGIN_DATA' : 'PLUGIN_DATA'}=${shellPath(path.resolve(data))} ` : '';
-  return `AgentGuard presets: solo-dev, careful and strict. No key or network is needed. Apply one by typing: ! ${variable}node ${shellPath(path.join(path.resolve(root), 'runtime', 'policy-cli.cjs'))} preset careful`;
+  if (host === 'claude-code') {
+    const variable = data ? `CLAUDE_PLUGIN_DATA=${shellPath(path.resolve(data))} ` : '';
+    return `AgentGuard presets: solo-dev, careful and strict. No key or network is needed. Apply one by typing: ! ${variable}node ${shellPath(path.join(path.resolve(root), 'runtime', 'policy-cli.cjs'))} preset careful`;
+  }
+  const {ownerCommandPrefix, shellQuote} = require('./common.cjs');
+  const cliPath = path.join(path.resolve(root), 'runtime', 'policy-cli.cjs');
+  const prefix = data ? ownerCommandPrefix({data, cliPath, host: 'codex'}) : (shellQuote(cliPath) ? `node ${shellQuote(cliPath)}` : null);
+  if (!prefix) {
+    return "AgentGuard presets: solo-dev, careful and strict. No key or network is needed. In your own terminal, run policy-cli.cjs preset careful from this plugin's runtime folder with this session's data folder.";
+  }
+  return `AgentGuard presets: solo-dev, careful and strict. No key or network is needed. Apply one in your own terminal: ${prefix} preset careful`;
 }
 function registerLedger(data, home = homeDirectory()) {
   // Burn status can find both hosts without copying any ledger content.

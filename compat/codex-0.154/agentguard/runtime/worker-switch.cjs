@@ -20,7 +20,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawn} = require('node:child_process');
-const {locations, identifier} = require('./common.cjs');
+const {locations, identifier, ownerCommandPrefix} = require('./common.cjs');
 
 const REQUEST_LIFE_MS = 15 * 60 * 1000;   // a press not acted on by then is forgotten
 const CLAIM_LIFE_MS = 6 * 60 * 1000;      // an apply that died is not waited for longer than this
@@ -68,11 +68,18 @@ function switchStatus(loc, now = Date.now()) {
 
 // One line for a session that starts while an older worker is deciding.
 function olderWorkerLine(host, data) {
-  const worker = current(locations(data)), plugin = mine();
+  const loc = locations(data);
+  const worker = current(loc), plugin = mine();
   if (!worker || !older(worker.version, plugin)) return null;
-  return 'AgentGuard: an older worker (' + (worker.version ?? 'from before 0.7.3') + ') is still deciding on this machine, so checks added since then are not running in this session. '
-    + (host === 'claude-code' ? 'Open /agentguard and choose Switch to hand this machine over to ' + plugin + ', or close the sessions that started the old worker.'
-      : 'This version (' + plugin + ') takes over when the sessions that started the old worker are closed.');
+  const lead = 'AgentGuard: an older worker (' + (worker.version ?? 'from before 0.7.3') + ') is still deciding on this machine, so checks added since then are not running in this session. ';
+  if (host === 'claude-code') {
+    return lead + 'Open /agentguard and choose Switch to hand this machine over to ' + plugin + ', or close the sessions that started the old worker.';
+  }
+  const waitLine = 'The old worker stays up for a few minutes after the last old session closes, and ' + plugin + ' takes over then.';
+  const prefix = ownerCommandPrefix({data: loc.data, cliPath: path.join(__dirname, 'control.cjs'), host: 'codex'});
+  return prefix
+    ? `${lead}${waitLine} To switch now after closing old sessions, run this in your own terminal: ${prefix} stop`
+    : `${lead}${waitLine}`;
 }
 
 // The pane's press. Leaves the note only while an older worker is the one deciding.

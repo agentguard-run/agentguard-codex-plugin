@@ -8,7 +8,20 @@ const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 const { createHash } = require('node:crypto');
-const sdk = require('./dependencies.cjs').loadDependency('@agentguard-run/spend');
+let sdk;
+try {
+  sdk = require('./dependencies.cjs').loadDependency('@agentguard-run/spend');
+} catch (error) {
+  if (require.main === module) {
+    let notice = null;
+    try { notice = require('./dependencies.cjs').missingDependenciesNotice(); } catch {}
+    if (notice) {
+      process.stderr.write(notice + '\n');
+      process.exit(1);
+    }
+  }
+  throw error;
+}
 const { openReport } = require('./open-report.cjs');
 const { locations, hostContext } = require('./common.cjs');
 const {readPolicy} = require('./policy-file.cjs');
@@ -411,9 +424,8 @@ function resolveCodexPluginRoot(options = {}, env = process.env) {
   const activeHost = options.host || context.host;
   if (activeHost !== 'codex') return null;
   if (options.pluginRoot) return path.resolve(options.pluginRoot);
-  if (env.PLUGIN_ROOT) return path.resolve(env.PLUGIN_ROOT);
-  const selfRoot = path.resolve(__dirname, '..');
-  return require('./dependencies.cjs').codexCacheDataDirectory(selfRoot, env) ? selfRoot : null;
+  const candidate = env.PLUGIN_ROOT ? path.resolve(env.PLUGIN_ROOT) : path.resolve(__dirname, '..');
+  return require('./dependencies.cjs').codexCacheDataDirectory(candidate, env) ? candidate : null;
 }
 
 function createReader(options = {}) {
@@ -613,7 +625,7 @@ function createReader(options = {}) {
       // The team's shared caps as the worker cached them: counts and times, read from its file.
       let teamCaps = null;
       try { teamCaps = require('./team-caps-status.cjs').readTeamCapsStatus(dataDir); } catch { teamCaps = null; }
-      const codexRoot = resolveCodexPluginRoot(options);
+      const codexRoot = resolveCodexPluginRoot(options, options.env ?? process.env);
       const checkedFolder = codexRoot ? inspectCodexPluginFolder(codexRoot, {maxEntries: options.maxPluginEntries}) : null;
       const pluginFolder = checkedFolder
         ? {changed: checkedFolder.changed, ...(checkedFolder.reason ? {reason: checkedFolder.reason} : {}), ...(checkedFolder.capped ? {capped: true} : {}), warning: checkedFolder.warning}
@@ -731,5 +743,5 @@ function startServer(reader = createReader()) {
   return input;
 }
 
-module.exports = { createReader, handleRpc, startServer, TOOLS, resolveScoreOrigin, parseScorePayload, validateEntry, inspectCodexPluginFolder, PLUGIN_WALK_CAP };
+module.exports = { createReader, handleRpc, startServer, TOOLS, resolveScoreOrigin, parseScorePayload, validateEntry, inspectCodexPluginFolder, resolveCodexPluginRoot, PLUGIN_WALK_CAP };
 if (require.main === module) startServer();

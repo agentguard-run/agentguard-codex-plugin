@@ -15,6 +15,12 @@ host-specific paths, not interchangeable fallbacks.
 Include the known host `sessionId` in the tool arguments when available so
 the returned license state belongs to that session. Do not invent an ID.
 
+On Codex, check `pluginFolder` in the returned status first. When
+`pluginFolder.warning` is not null, print `pluginFolder.warning` verbatim
+(including any setup command) at the top of the status summary, before the
+license and decision totals, so the user knows why Codex may skip or refuse
+hooks and how to fix it.
+
 Report the license tier, `seatsUsed`, `seatLimit`, `seatStorage`,
 `seatsVerified`, expiry, effective mode, and reason from the returned `license`
 object. Include offline grace or unavailable seat registration when reported.

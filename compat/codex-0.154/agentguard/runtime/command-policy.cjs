@@ -463,11 +463,13 @@ function categories(tool, input, options) {
     // variable, a policy module or a node one-liner that mentions them, named
     // anywhere in the command, is enough.
     for (const [index, text] of commands.entries()) {
-      const plain = unescape(text), bare = unquoted(text);
+      // A part with no quote character reads the same with its quotes removed, so the second reading is
+      // made only where it can differ. A long command of plain parts pays for one reading, as before 0.7.15.
+      const plain = unescape(text), quoted = /['"]/.test(text), bare = quoted ? unquoted(text) : plain;
       if (!policyInspection && (STATE_VARIABLES.test(plain) || configuredRoots().some(root => plain.includes(root)) || /\/(?:policy-approvals|org-policy(?:-status)?\.json|policy\.json)\b/.test(plain) && ctx.roots().some(root => plain.includes(root)))) stop('plugin_state');
-      if (!exempt && (MODULE_REFERENCE.test(plain) || MODULE_REFERENCE.test(bare))) stop('policy_cli');
+      if (!exempt && (MODULE_REFERENCE.test(plain) || quoted && MODULE_REFERENCE.test(bare))) stop('policy_cli');
       if (!walker && !exempt && BURN_TELEMETRY.test(plain)) stop('policy_cli');
-      if (!exempt && !policyInspection && (MODULE_MENTION.test(plain) || MODULE_MENTION.test(bare)) && lines[index].some(line => { const list = tokens(unquoted(line)).map(token => path.basename(token)); return ordered(list, is(/^node(?:\.exe)?$/i), is(/^(?:-e|--eval|-p|--print|-)$/)); })) stop('policy_cli');
+      if (!exempt && !policyInspection && (MODULE_MENTION.test(plain) || quoted && MODULE_MENTION.test(bare)) && lines[index].some(line => { const list = tokens(quoted ? unquoted(line) : unescape(line)).map(token => path.basename(token)); return ordered(list, is(/^node(?:\.exe)?$/i), is(/^(?:-e|--eval|-p|--print|-)$/)); })) stop('policy_cli');
       if ((!walker && BURN_OVERRIDE_TEXT.test(plain)) || BURN_STATE_TEXT.test(plain) || burnFilesConfigured().some(file => plain.includes(file))) override('command');
       if (!walker && lines[index].some(line => BURN_OVERRIDE_UNQUOTED.test(unquoted(line)))) override('command');
       if (!walker && BURN_CODE.test(plain) && BURN_CODE_OVERRIDE.test(plain) && lines[index].some(line => { const list = tokens(line).map(token => path.basename(token)); return ordered(list, is(/^node(?:\.exe)?$/i), is(/^(?:-e|--eval|-p|--print|-)$/)); })) override('command');

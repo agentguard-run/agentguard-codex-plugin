@@ -288,9 +288,47 @@ test('a session that starts while an older worker decides is told in one line, a
   const pid = await s.oldWorker('stops', '0.7.3');
   if (worker.older('0.7.3', MINE)) {
     assert.match(worker.olderWorkerLine('claude-code', s.data), new RegExp('^AgentGuard: an older worker \\(0\\.7\\.3\\) is still deciding on this machine, so checks added since then are not running in this session\\. Open /agentguard and choose Switch to hand this machine over to ' + MINE.replace(/\./g, '\\.') + ', or close the sessions that started the old worker\\.$'));
-    assert.match(worker.olderWorkerLine('codex', s.data), /takes over when the sessions that started the old worker are closed\.$/);
-    assert.doesNotMatch(worker.olderWorkerLine('codex', s.data), /\/agentguard/);
+    const codexLine = worker.olderWorkerLine('codex', s.data);
+    assert.match(codexLine, /stays up for a few minutes after the last old session closes, and .* takes over then\./);
+    assert.match(codexLine, /To switch now after closing old sessions, run this in your own terminal: PLUGIN_DATA='.+?' node '.+?\/runtime\/control\.cjs' stop$/);
+    // Codex has no /agentguard command to open; the installed path in the stop command may hold that word.
+    assert.doesNotMatch(codexLine, /Open \/agentguard|(?:^|\s)\/agentguard(?:\s|$)/);
   }
   process.kill(pid, 'SIGTERM'); await until(() => !alive(pid));
   assert.equal(worker.olderWorkerLine('claude-code', s.data), null);
+});
+
+test('Codex olderWorkerLine stop command runs as pasted and stops the older worker, and falls back on control characters', async t => {
+  const s = scratch(t);
+  const pid = await s.oldWorker('stops', '0.7.3');
+  if (!worker.older('0.7.3', MINE)) return;
+  const line = worker.olderWorkerLine('codex', s.data);
+  assert.doesNotMatch(line, /[\u2013\u2014]|--|Agent Guard/);
+  const match = /run this in your own terminal: (.+ stop)$/.exec(line);
+  assert.ok(match, line);
+  const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-switch-cwd-'));
+  t.after(() => fs.rmSync(otherDir, {recursive: true, force: true}));
+  const stopped = spawnSync('/bin/sh', ['-c', match[1]], {
+    cwd: otherDir,
+    env: {PATH: [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter), HOME: otherDir},
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.equal(await until(() => !alive(pid), 5000), true, 'printed stop command should stop the older worker');
+  assert.equal(stops(s).length, 1);
+  assert.equal(signals(s).length, 0);
+
+  // Failure/fallback case: a data folder containing a control character prints no command.
+  const badData = path.join(otherDir, 'bad\ndata');
+  const badLoc = common.locations(badData);
+  client.ensurePrivateIpc(badLoc);
+  t.after(() => fs.rmSync(badLoc.ipc, {recursive: true, force: true}));
+  const badChild = spawn(process.execPath, [path.join(__dirname, 'helper-old-worker.cjs'), badLoc.ipc, 'stops', '0.7.3'], {detached: true, stdio: 'ignore'});
+  badChild.unref(); s.pids.add(badChild.pid);
+  assert.equal(await until(() => worker.current(badLoc)?.pid === badChild.pid), true);
+  const fallbackLine = worker.olderWorkerLine('codex', badData);
+  assert.match(fallbackLine, /stays up for a few minutes after the last old session closes, and .* takes over then\.$/);
+  assert.doesNotMatch(fallbackLine, /PLUGIN_DATA=|control\.cjs/);
+  process.kill(badChild.pid, 'SIGTERM'); await until(() => !alive(badChild.pid));
 });

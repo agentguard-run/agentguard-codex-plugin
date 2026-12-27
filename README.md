@@ -27,11 +27,11 @@ Claude Code installs the plugin's dependencies by itself. If AgentGuard says its
 ```sh
 codex plugin marketplace add agentguard-run/agentguard-codex-plugin
 codex plugin add agentguard@agentguard
-# In the installed plugin root reported by Codex:
-cd ~/.codex/plugins/cache/agentguard/agentguard/<version> && node scripts/setup.cjs
+# In your own terminal, inside the exact installed plugin root reported by Codex (use $CODEX_HOME if set; do not use a wildcard if older versions remain):
+cd "${CODEX_HOME:-$HOME/.codex}/plugins/cache/agentguard/agentguard/<version>" && node scripts/setup.cjs
 ```
 
-`scripts/setup.cjs` saves the plugin's dependencies in the Codex plugin data folder and leaves the installed plugin folder untouched, because Codex checks the installed folder's contents each time a hook runs.
+`scripts/setup.cjs` saves the plugin's dependencies in the Codex plugin data folder and leaves the installed plugin folder untouched, because Codex checks the installed folder's contents each time a hook runs. Then start a new Codex session, open `/hooks` and trust the AgentGuard hooks. Run `node scripts/setup.cjs` again in the new version folder after every plugin update and review `/hooks` again.
 
 ## FAQ
 
@@ -89,7 +89,7 @@ The hooks in `hooks/hooks.json` run on every tool call, at session start and end
 
 - **PreToolUse** (`burn-gate.cjs`, then `spend-gate.cjs`): the only hooks that decide on a tool call. They answer `ask` or `deny`: an ordinary call gets no answer from them, so Claude Code's own permission rules and prompts apply as usual. They never answer `allow` in Claude Code. The one `allow` is in Codex, for a launch that opt-in helper model routing changes (below), because Codex applies a changed launch only together with `allow`.
   - The burn gate looks at sub-agent launches (Task and Agent). Over a limit (15 in 15 active minutes, 40 in 120, 5B tokens in a session, or more than two levels deep), it answers `ask` in default, accept edits, auto and plan mode, so Claude Code shows you its own prompt and you decide. Only where no prompt can show (bypass permissions, don't ask and print mode) does it answer `deny` with the STOP box. `"stopStyle": "deny"` in `burn-policy.json` makes it deny everywhere. In Codex, which has no prompt, a launch over a limit is refused until you allow it.
-  - Depth limit (opt-in, off by default). With `max_depth` set in your policy (the preset "Copies ask before launching copies" sets 1), a launch deeper than the limit is held the same way: `ask` in Claude Code's default, manual, accept edits, auto and plan modes, and elsewhere, and in Codex, `deny` until you approve that exact launch with `node runtime/policy-cli.cjs pending` in your own terminal. Where the host does not report a launch's depth, the gate adds a one-line notice and the count limits still apply.
+  - Depth limit (opt-in, off by default). With `max_depth` set in your policy (the preset "Copies ask before launching copies" sets 1), a launch deeper than the limit is held the same way: `ask` in Claude Code's default, manual, accept edits, auto and plan modes, and elsewhere, and in Codex, `deny` until you approve that exact launch by running the pending command printed in the hold message in your own terminal. Where the host does not report a launch's depth, the gate adds a one-line notice and the count limits still apply.
   - Helper model routing (opt-in, off by default). With `helper_models` enabled, once the session's recorded tokens pass your `token_budget`, a new launch of a listed helper type, not a kept type, gets the model you chose: the gate returns the launch's own input with only its `model` field changed (`updatedInput`). In Claude Code the permission decision stays as it was, including an outstanding ask. In Codex the change comes with `allow`, and only for default, worker and explorer launches when no custom agent roles are defined in `~/.codex` or the project's `.codex` folders, which the gate reads to check. Where a launch cannot be changed (a Claude Code fork, or another Codex launch), it holds the launch the same way as the depth limit and names the model to choose. The main session, kept types and resumed launches keep their models, and in shadow mode it only records what it would have chosen.
   - The spend gate answers `deny` when your policy refuses a call (a tool outside your allowlist, a spend cap reached or a built-in guard pack rule), and `ask` where a policy rule says to ask you, including a sensitive call in a session another agent's message has entered. While Burn enforces, an agent's attempt to lift a STOP itself is denied.
   - What they change: nothing in the call, except the `model` field of a launch that helper model routing changes. They never change any other tool input, and never any output. They add one signed, content-free row to the ledger (for a launch, with its depth, agent type and the requested and chosen model names) and can show a one-line notice.
@@ -307,10 +307,13 @@ In Claude Code, the two commands under
 [Install in Claude Code](#install-in-claude-code) are the whole installation:
 Claude Code installs locked npm dependencies for cached marketplace plugins
 with lifecycle scripts disabled, and the plugin loads them from its own
-`node_modules`. In Codex and ChatGPT Work, change into the installed plugin
-version folder after adding the plugin and run `node scripts/setup.cjs` to
+`node_modules`. In Codex and ChatGPT Work, open your own terminal (outside Codex), change into
+the exact installed version folder under `${CODEX_HOME:-$HOME/.codex}/plugins/cache/agentguard/agentguard/<version>` (do not use a wildcard if older versions remain) and run `node scripts/setup.cjs` to
 save the locked registry dependencies in the plugin's persistent data folder
-without changing the installed plugin folder.
+without changing the installed plugin folder. Then start a new Codex session,
+open `/hooks` and trust the AgentGuard hooks. Run `node scripts/setup.cjs`
+again in the new version folder after every plugin update and review `/hooks`
+again.
 
 The plugin depends on published `@agentguard-run/spend ^0.22.0` and
 `@agentguard-run/burn ^0.7.5`. It uses no sibling links. Burn's lockfile
@@ -505,9 +508,10 @@ current host's plugin data environment. The policy skill supplies those paths.
 A new session gives the preset hint once per installation, as a command you
 can paste with this installation's absolute paths, for example
 `! CLAUDE_PLUGIN_DATA="<data directory>" node "<plugin root>/runtime/policy-cli.cjs" preset careful`
-in Claude Code (`PLUGIN_DATA` in Codex). A `!` command runs in your own shell,
-which does not carry the plugin's variables, so the command names the data
-directory itself.
+in Claude Code (where `!` runs the command in your own shell). In Codex, run
+the printed `PLUGIN_DATA=...` command in your own terminal without `!`.
+Because your own terminal does not carry the plugin's variables, the command
+names the data directory itself.
 
 - `preset solo-dev`: original defaults, no cap, inbox guard off.
 - `preset careful`: block force pushes, recognized deploys and rm outside the workspace; ask before a payment (below); $15 daily cap; inbox guard on.
@@ -538,15 +542,17 @@ Strict asks for all shell and connector calls because they can open a network
 connection. Claude Code uses its native approval prompt. Codex's hook API does
 not support ask, so the call is held and the model is told that the operator
 decides. The token is not shown to the model. The operator runs `pending` and
-then `approve <token>` in their own terminal. Approval expires in five minutes,
-is consumed once, and is bound to the exact session, tool, input hash and
-policy. GP020 also binds approval to the scanned file state. Other rules and caps still apply. Only the exact packaged `show` and
+then `approve <token>` in their own terminal. An approval lasts five minutes
+from when you approve, is consumed once, and is bound to the exact session,
+tool, input digest and policy. GP020 also binds approval to the scanned file
+state. Other rules and caps still apply. Only the exact packaged `show` and
 `explain` commands, run by the same Node binary with no wrapper, assignment or
 quoting, are exempt from the strict ask.
 
 What this guarantees on Codex: approval comes only from the operator's own
-terminal. The agent's shell cannot run `approve`, `pending`, `preset`,
-`set-cap`, `block`, `allow`, `push` or `quiet`, and any shell command or file
+terminal. The agent's shell cannot run `approve`, `pending`, `clear-origin`,
+`preset`, `set-cap`, `set-depth`, `helper-model`, `block`, `allow`, `push`,
+`benchmark` or `quiet`, and any shell command or file
 write that reaches the plugin's data directory, the Burn home or the hook IPC
 directory is stopped on every host before policy runs. The stop recognizes the
 helper and those paths as the shell would see them: after backslash removal,
@@ -937,19 +943,23 @@ equivalent managed hook entries. See the
 and [managed configuration documentation](https://developers.openai.com/codex/enterprise/managed-configuration).
 
 The administrator installs the reviewed package and Node 22 through MDM,
-then configures two `PreToolUse` commands and one `PostToolUse` command with
-matcher `.*`. Use absolute script paths under the managed directory, and
-set `PLUGIN_ROOT` plus a private per-user `PLUGIN_DATA` directory for each
-command. Managed commands do not inherit plugin-specific paths simply
-because they invoke these scripts. The reviewed commands are
-`hooks/burn-gate.cjs`, `hooks/spend-gate.cjs`, and `hooks/receipt.cjs`.
+then configures all six reviewed hook commands: two `PreToolUse` commands
+and one `PostToolUse` command with matcher `.*`, plus `UserPromptSubmit`,
+`SessionStart` and `SessionEnd`. Use absolute script paths under the
+managed directory, and set `PLUGIN_ROOT` plus a private per-user
+`PLUGIN_DATA` directory for each command. Managed commands do not inherit
+plugin-specific paths simply because they invoke these scripts. The six
+reviewed commands are `hooks/burn-gate.cjs`, `hooks/spend-gate.cjs`,
+`hooks/receipt.cjs`, `hooks/prompt-submit.cjs`, `hooks/session-start.cjs`
+and `hooks/session-end.cjs`.
 
-License resolution also needs the reviewed session startup command. It
-uses private file IPC to ask the detached worker for the bounded license refresh
-outside the hook process. Include that startup entry when delivering managed
-hooks; the tool gates only consume its saved result. Include the reviewed
-`SessionEnd` command so a closing session removes its local heartbeat entry.
-The worker maintains seat heartbeats outside those hook processes.
+`UserPromptSubmit` (`hooks/prompt-submit.cjs`) checks incoming prompts for
+messages from other agents. `SessionStart` (`hooks/session-start.cjs`) uses
+private file IPC to ask the detached worker for the bounded license refresh
+outside the hook process; the tool gates only consume its saved result.
+`SessionEnd` (`hooks/session-end.cjs`) removes the session's local heartbeat
+entry and requests its work receipt. The worker maintains seat heartbeats
+outside those hook processes.
 
 Managed delivery does **not** change these scripts' fail-open contract or
 make the host fail closed on crashes or timeouts. Firms requiring fail-closed
@@ -1112,7 +1122,7 @@ To turn asking on, set the limit in whole cents (`null`, the default, never asks
 AgentGuard: first session on claude-sonnet-5-5 on this machine. Instructions written for your last model can misfire on a new one: Claude Code's /doctor prompt-audit checks your CLAUDE.md files, skills and prompts for them. To see how your sessions on each model differ (tokens, sub-agents, cost): ! npx agentguard-burn@latest models
 ```
 
-The first model AgentGuard ever sees on a machine sets the baseline and shows nothing. Quiet on removes the line. The command is Burn's per-model view: your sessions grouped by model, oldest model first, so the last model and the new one read as a before and after. The plugin ships Burn 0.7.2, which has that view. The line names `agentguard-burn@latest` because npx reuses a copy it cached from an earlier `npx agentguard-burn`, and a copy cached before Burn 0.7.2 has no `models` command. If the Burn the plugin loads has no per-model view (Burn before 0.7.2), the line ends with `! npx agentguard-burn compare` instead, which compares your last two sessions side by side.
+The first model AgentGuard ever sees on a machine sets the baseline and shows nothing. Quiet on removes the line. The command is Burn's per-model view: your sessions grouped by model, oldest model first, so the last model and the new one read as a before and after. The plugin ships Burn 0.7.2 or later, which has that view. The line names `agentguard-burn@latest` because npx reuses a copy it cached from an earlier `npx agentguard-burn`, and a copy cached before Burn 0.7.2 has no `models` command. If the Burn the plugin loads has no per-model view (Burn before 0.7.2), the line ends with `! npx agentguard-burn compare` instead, which compares your last two sessions side by side.
 
 **Codex.** Codex has no model switch event, but every Codex hook call names the active model. The worker compares it with the last model it saw for the session and signs a `model_switch` row with `switchSource: "observed"` when it changed, without an estimate (Codex sends none). Only the main thread counts: Codex sub-agent hooks use the parent's session id and carry an `agent_id`, and a sub-agent on a helper model is not a switch. The first model seen for a session is not a switch. The last model per session is kept in `session-models.json` in the plugin's data folder (session ids, model names and times, the latest 1,000 sessions), so a worker restart misses nothing. A switch is recorded at the session's next tool call. Codex shows the first-session line at session start in its own words, without Claude Code's command.
 
@@ -1134,7 +1144,7 @@ The notifier is a small app built from the bundled source on your Mac into `~/Li
 
 A launch waiting for your answer in Claude Code does not notify: the prompt is already in front of you. Shadow decisions and other platforms do not notify. Repeated delivery of the same signed decision does not notify again. Test runs never post desktop notifications: `NODE_TEST_CONTEXT` with a value or `AGENTGUARD_NOTIFY_SUPPRESS=1` suppresses real notification calls.
 
-Free upgrade moments are local display only. After an enforced STOP, one Solo line can appear separately from the block reason, at most once in a rolling seven-day window. Burn status shows UTC month-to-date local counts and one Team invitation per month. SessionStart announces each plugin version once, and once per machine says AgentGuard is on, what the limits are and how to see where a session went (`! npx agentguard-burn why`); that line waits while this machine is in shadow or the plugin's dependencies are missing. When a session ends, a detached process reads its transcript with Burn and keeps the one tip `npx agentguard-burn why` would end it with, except that where `why` points to this plugin the tip names the action a STOP gives instead ("Give related work to one sub-agent instead of several."); the next new session (a startup or `/clear`, not a resume or compaction) shows it once, after every other line, as "AgentGuard tip from your last session: ...". The same words are not shown twice within a day, and the hooks themselves never read a transcript. If Burn ignores `burn-policy.json` (bad JSON, no "mode", no "thresholds"), enforcement is off, so session start says so first, in Burn's own words, even with `quiet on`, and the "AgentGuard is on" line waits until the file is fixed. `quiet on` shares a permanent local marker with Burn under `AGENTGUARD_HOME` or the default AgentGuard home; presets do not reset it. No request, decision reason or receipt contains upgrade copy.
+Free upgrade moments are local display only. After an enforced STOP, one Solo line can appear separately from the block reason, at most once in a rolling seven-day window. Burn status shows UTC month-to-date local counts and one Team invitation per month. SessionStart announces each plugin version once, and once per machine says AgentGuard is on, what the limits are and how to see where a session went (`! npx agentguard-burn why` in Claude Code, or `npx agentguard-burn why` in your own terminal in Codex); that line waits while this machine is in shadow or the plugin's dependencies are missing. When a session ends, a detached process reads its transcript with Burn and keeps the one tip `npx agentguard-burn why` would end it with, except that where `why` points to this plugin the tip names the action a STOP gives instead ("Give related work to one sub-agent instead of several."); the next new session (a startup or `/clear`, not a resume or compaction) shows it once, after every other line, as "AgentGuard tip from your last session: ...". The same words are not shown twice within a day, and the hooks themselves never read a transcript. If Burn ignores `burn-policy.json` (bad JSON, no "mode", no "thresholds"), enforcement is off, so session start says so first, in Burn's own words, even with `quiet on`, and the "AgentGuard is on" line waits until the file is fixed. `quiet on` shares a permanent local marker with Burn under `AGENTGUARD_HOME` or the default AgentGuard home; presets do not reset it. No request, decision reason or receipt contains upgrade copy.
 
 ## AgentGuard Live in Claude Code
 

@@ -100,7 +100,7 @@ test('public README opens with install commands for each host, links the hosted 
   assert.ok(blocks.some(commands => JSON.stringify(commands) === JSON.stringify([
     'codex plugin marketplace add agentguard-run/agentguard-codex-plugin',
     'codex plugin add agentguard@agentguard',
-    'cd ~/.codex/plugins/cache/agentguard/agentguard/<version> && node scripts/setup.cjs',
+    'cd "${CODEX_HOME:-$HOME/.codex}/plugins/cache/agentguard/agentguard/<version>" && node scripts/setup.cjs',
   ])), 'the Codex install block keeps its three commands');
   assert.match(intro, /installed plugin root reported by Codex/);
   // The clip lives on the site. Claude's directory holds any non-image binary
@@ -162,4 +162,61 @@ test('plugin and Burn licenses carry the exact free use, verification, dependenc
   assert.equal(read('compat/codex-0.154/agentguard/LICENSE'), plugin);
   assert.doesNotMatch(read('README.md'), /same as the Spend package/);
   assert.match(read('README.md'), /Anyone who receives an exported record may run the plugin to verify it, without fee/);
+});
+
+test('README top Codex install and Details Install agree on own terminal, CODEX_HOME, no wildcard, /hooks and updates', () => {
+  const readme = read('README.md');
+  const codexTop = readme.match(/## Install in Codex[^\n]*\n([\s\S]*?)\n## /)?.[1] ?? '';
+  const detailsInstall = readme.match(/### Install\n([\s\S]*?)\n#### Codex hook trust\n/)?.[1] ?? '';
+  for (const [label, section] of [['top install', codexTop], ['Details Install', detailsInstall]]) {
+    assert.match(section, /your own terminal/i, label);
+    assert.match(section, /CODEX_HOME/, label);
+    assert.match(section, /wildcard/, label);
+    assert.match(section, /\/hooks/, label);
+    assert.match(section, /update/i, label);
+  }
+});
+
+test('agentguard-status skill instructs printing pluginFolder.warning first when non-null', () => {
+  const statusSkill = read('skills/agentguard-status/SKILL.md');
+  assert.match(statusSkill, /pluginFolder\.warning/);
+  assert.match(statusSkill, /top of the status summary|first/i);
+  // The front matter fences are three hyphens; the copy rule is about the prose under them.
+  assert.doesNotMatch(statusSkill.replace(/^---\n[\s\S]*?\n---\n/, ''), /[\u2013\u2014]|--|Agent Guard/);
+});
+
+test('policy skill, README and enterprise install doc carry no stale 0.7.14 claims', () => {
+  const policySkill = read('skills/agentguard-policy/SKILL.md');
+  const normPolicy = policySkill.replace(/\s+/g, ' ');
+  assert.doesNotMatch(normPolicy, /show, explain, quiet and approval helper remain usable/);
+  assert.match(normPolicy, /exact bare `show` (?:or|and) `explain`/);
+  assert.match(normPolicy, /five minutes from when you approve/);
+  assert.doesNotMatch(policySkill, /[\u2013\u2014]|Agent Guard/);
+
+  const readme = read('README.md');
+  assert.doesNotMatch(readme, /with `node runtime\/policy-cli\.cjs pending` in your own terminal/);
+  assert.doesNotMatch(readme, /input hash/);
+  assert.match(readme, /input digest/);
+  for (const verb of ['clear-origin', 'set-depth', 'helper-model', 'benchmark']) {
+    assert.match(readme, new RegExp(`cannot run[\\s\\S]{0,200}\`${verb}\``), verb);
+  }
+  const managed = (readme.match(/### Managed installation and fail-closed firms\n([\s\S]*?)\n### /)?.[1] ?? '').replace(/\s+/g, ' ');
+  assert.match(managed, /six reviewed/i);
+  assert.match(managed, /UserPromptSubmit/);
+  assert.match(managed, /hooks\/prompt-submit\.cjs/);
+  assert.doesNotMatch(readme, /The plugin ships Burn 0\.7\.2,/);
+  assert.match(readme, /The plugin ships Burn 0\.7\.2 or later/);
+
+  const enterprise = read('docs/ENTERPRISE_INSTALL.md');
+  const normEnterprise = enterprise.replace(/\s+/g, ' ');
+  assert.doesNotMatch(normEnterprise, /provisions its registry dependencies with `npm ci`/);
+  assert.match(normEnterprise, /node scripts\/setup\.cjs/);
+  assert.doesNotMatch(normEnterprise, /The five bundled hooks/);
+  assert.match(normEnterprise, /six bundled hooks/i);
+  assert.match(enterprise, /\[\[hooks\.UserPromptSubmit\]\]/);
+  assert.match(enterprise, /hooks\/prompt-submit\.cjs/);
+  assert.doesNotMatch(normEnterprise, /The hash does not include the bytes of a referenced script or its imported modules\. Editing only those files does not trigger Modified\./);
+  assert.match(normEnterprise, /Current Codex also checks the contents of an installed plugin folder/);
+  assert.match(normEnterprise, /definition hash only and have not been validated against current Codex/);
+  assert.doesNotMatch(enterprise, /[\u2013\u2014]|--|Agent Guard/);
 });

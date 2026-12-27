@@ -25,7 +25,11 @@ function start() {
 module.exports = {legacyDataDirectory, start};
 if (require.main === module) {
   try { start(); } catch {
-    process.stderr.write('agentguard: legacy MCP requires valid cache/data configuration and provisioned dependencies.\n');
+    let notice = null;
+    if (process.env.PLUGIN_DATA) {
+      try { notice = require('./dependencies.cjs').missingDependenciesNotice({host: 'codex'}); } catch {}
+    }
+    process.stderr.write((notice ?? 'agentguard: legacy MCP requires valid cache/data configuration and provisioned dependencies.') + '\n');
     process.exitCode = 1;
   }
 }

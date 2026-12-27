@@ -7,10 +7,10 @@ const os = require('node:os');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
 const fc = require('fast-check');
-const {setup, NPM_ARGS, NEXT_STEP_LINE, SetupError} = require('../scripts/setup.cjs');
+const {setup, npmFailureMessage, NPM_ARGS, NEXT_STEP_LINE, EXPLICIT_DATA_NEXT_STEP_LINE, CLAUDE_SETUP_ERROR, CODEX_SHELL_HINT, SetupError} = require('../scripts/setup.cjs');
 const {provision} = require('../scripts/provision-dependencies.cjs');
-const {dependencyInfo, validateProvision, missingDependenciesNotice, shellQuote} = require('../runtime/dependencies.cjs');
-const {createReader, handleRpc, inspectCodexPluginFolder, PLUGIN_WALK_CAP} = require('../runtime/mcp.cjs');
+const {dependencyInfo, validateProvision, missingDependenciesNotice, codexCacheDataDirectory, setupCommand, loadDependency, shellQuote} = require('../runtime/dependencies.cjs');
+const {createReader, handleRpc, inspectCodexPluginFolder, resolveCodexPluginRoot, PLUGIN_WALK_CAP} = require('../runtime/mcp.cjs');
 const {expectedFiles, destination: compatDestination} = require('../scripts/build-compat.cjs');
 
 const sourceRoot = path.resolve(__dirname, '..');
@@ -929,7 +929,7 @@ test('missingDependenciesNotice names setup.cjs quoted for /bin/sh in Codex', t 
   const data = path.join(temporary, 'codex-data');
   fs.mkdirSync(data, {mode: 0o700});
   const expectedSetupPath = path.join(oddRoot, 'scripts', 'setup.cjs');
-  const expectedMessage = `AgentGuard can't start: its dependencies are missing. Run node ${shellQuote(expectedSetupPath)} in your own terminal, then start a new session.`;
+  const expectedMessage = `AgentGuard can't start: its dependencies are missing. Run PLUGIN_DATA=${shellQuote(data)} node ${shellQuote(expectedSetupPath)} in your own terminal, then start a new session.`;
 
   assert.equal(missingDependenciesNotice({root: oddRoot, env: {PLUGIN_ROOT: oddRoot, PLUGIN_DATA: data}}), expectedMessage);
   assert.equal(shellQuote("/path/with 'quote'/scripts/setup.cjs"), "'/path/with '\\''quote'\\''/scripts/setup.cjs'");
@@ -1236,4 +1236,433 @@ test('postinstall with a data folder other than Codex\'s own does not promise a 
   const setupRun = setup({root: pluginRoot, env, stdout: {write() {}}, install: () => { throw new Error('nothing to install: the copy exists'); }});
   assert.equal(setupRun.removedLeftover, false);
   assert.equal(fs.existsSync(path.join(pluginRoot, 'node_modules')), true);
+});
+
+// Pass 2 fixes
+test('setup checks for Node.js 22 or newer before touching disk', t => {
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-setup-node-ver-')));
+  t.after(() => fs.rmSync(temporary, {recursive: true, force: true}));
+  const pluginRoot = path.join(temporary, '.codex', 'plugins', 'cache', 'agentguard', 'agentguard', '0.7.15');
+  const dataRoot = path.join(temporary, '.codex', 'plugins', 'data', 'agentguard-agentguard');
+  populateInstalledPlugin(pluginRoot);
+  const before = snapshotTree(pluginRoot);
+
+  for (const bad of ['20.18.0', '18.19.1', '']) {
+    let called = false;
+    assert.throws(() => setup({
+      root: pluginRoot,
+      env: {HOME: temporary},
+      nodeVersion: bad,
+      stdout: {write() {}},
+      install: () => { called = true; },
+    }), error => {
+      assert.ok(error instanceof SetupError);
+      assert.match(error.message, /^AgentGuard setup failed: Node\.js 22 or newer is required/);
+      assert.doesNotMatch(error.message, /[\u2013\u2014]|--|Agent Guard/);
+      return true;
+    });
+    assert.equal(called, false);
+    assert.equal(fs.existsSync(dataRoot), false, 'old Node version must not create data directory');
+    assert.deepEqual(snapshotTree(pluginRoot), before);
+  }
+
+  let installed = false;
+  const ok = setup({
+    root: pluginRoot,
+    env: {HOME: temporary},
+    nodeVersion: '22.0.0',
+    stdout: {write() {}},
+    install: cwd => {
+      installed = true;
+      copyRegularModules(path.join(pluginRoot, 'package-lock.json'), path.join(cwd, 'node_modules'));
+    },
+  });
+  assert.equal(installed, true);
+  assert.equal(ok.alreadySaved, false);
+});
+
+test('setup names exact folders on folder errors, adds outside-Codex hint under CODEX_THREAD_ID, and classifies npm stderr causes without leaking raw stderr', t => {
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-setup-errors-')));
+  t.after(() => fs.rmSync(temporary, {recursive: true, force: true}));
+
+  // 1. Outside Codex cache without PLUGIN_DATA names pluginRoot; CODEX_THREAD_ID adds outside-Codex hint.
+  const outsideRoot = path.join(temporary, 'outside', 'agentguard');
+  populateInstalledPlugin(outsideRoot);
+  assert.throws(() => setup({root: outsideRoot, env: {HOME: temporary}, stdout: {write() {}}}), error => {
+    assert.ok(error.message.includes(outsideRoot), error.message);
+    assert.equal(error.message.includes(CODEX_SHELL_HINT), false);
+    return true;
+  });
+  assert.throws(() => setup({root: outsideRoot, env: {HOME: temporary, CODEX_THREAD_ID: 'thread-1'}, stdout: {write() {}}}), error => {
+    assert.ok(error.message.includes(outsideRoot), error.message);
+    assert.ok(error.message.endsWith(CODEX_SHELL_HINT), error.message);
+    return true;
+  });
+
+  // 2. Corrupt/incomplete digest folder names exact destination path.
+  const cacheRoot = path.join(temporary, '.codex', 'plugins', 'cache', 'agentguard', 'agentguard', '0.7.15');
+  const cacheData = path.join(temporary, '.codex', 'plugins', 'data', 'agentguard-agentguard');
+  populateInstalledPlugin(cacheRoot);
+  const info = dependencyInfo(cacheRoot);
+  const badDest = path.join(cacheData, 'dependencies', info.lockDigest);
+  fs.mkdirSync(badDest, {recursive: true, mode: 0o700});
+  fs.chmodSync(cacheData, 0o700);
+  fs.chmodSync(path.join(cacheData, 'dependencies'), 0o700);
+  fs.writeFileSync(path.join(badDest, 'provision.json'), '{broken', {mode: 0o600});
+  assert.throws(() => setup({root: cacheRoot, env: {HOME: temporary}, stdout: {write() {}}}), error => {
+    assert.ok(error.message.includes(badDest), error.message);
+    assert.match(error.message, /Remove .* and run setup again\./);
+    return true;
+  });
+  fs.rmSync(cacheData, {recursive: true, force: true});
+
+  // 3. Symlink data folder names exact data path.
+  const linkTarget = path.join(temporary, 'link-target');
+  fs.mkdirSync(linkTarget, {mode: 0o700});
+  fs.mkdirSync(path.dirname(cacheData), {recursive: true});
+  fs.symlinkSync(linkTarget, cacheData, 'dir');
+  assert.throws(() => setup({root: cacheRoot, env: {HOME: temporary}, stdout: {write() {}}}), error => {
+    assert.ok(error.message.includes(cacheData), error.message);
+    return true;
+  });
+  fs.unlinkSync(cacheData);
+
+  // 4. npm stderr classification names likely cause first and never prints raw stderr.
+  const SECRET_STDERR = 'RAW_STDERR_SECRET_991';
+  const cases = [
+    ['npm error code ENOTFOUND\n' + SECRET_STDERR, /network/i],
+    ['npm error code EACCES\n' + SECRET_STDERR, /permissions/i],
+    ['npm error code ENOSPC\n' + SECRET_STDERR, /disk space/i],
+    ['npm error unexpected\n' + SECRET_STDERR, /Check your network connection/],
+  ];
+  for (const [stderrText, expectedPattern] of cases) {
+    const msg = npmFailureMessage(stderrText);
+    assert.match(msg, expectedPattern, stderrText);
+    assert.equal(msg.includes(SECRET_STDERR), false, 'raw npm stderr must never be echoed');
+    assert.doesNotMatch(msg, /[\u2013\u2014]|--|Agent Guard/);
+  }
+
+  // 5. Real CLI subprocess with failing fake npm and CODEX_THREAD_ID.
+  const failBin = path.join(temporary, 'fail-npm-bin');
+  fs.mkdirSync(failBin, {mode: 0o700});
+  fs.writeFileSync(path.join(failBin, 'npm'), `#!/bin/sh\necho "npm error code ENOTFOUND ${SECRET_STDERR}" >&2\nexit 1\n`, {mode: 0o700});
+  const cliFail = spawnSync(process.execPath, [path.join(cacheRoot, 'scripts', 'setup.cjs')], {
+    cwd: cacheRoot,
+    env: codexEnv(temporary, failBin, {CODEX_THREAD_ID: 'codex-shell-1'}),
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  assert.equal(cliFail.status, 1);
+  assert.match(cliFail.stderr, /network/i);
+  assert.ok(cliFail.stderr.includes(CODEX_SHELL_HINT), cliFail.stderr);
+  assert.equal(cliFail.stderr.includes(SECRET_STDERR), false);
+});
+
+test('MCP launchers print the missingDependenciesNotice setup command on stderr when dependencies are missing', t => {
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-mcp-missing-')));
+  t.after(() => fs.rmSync(temporary, {recursive: true, force: true}));
+
+  // 1. Legacy MCP in Codex cache without provisioned dependencies.
+  const cacheRoot = path.join(temporary, '.codex', 'plugins', 'cache', 'agentguard', 'agentguard', '0.7.15');
+  for (const name of ['runtime', 'hooks', 'config', 'package.json', 'package-lock.json']) {
+    fs.cpSync(path.join(sourceRoot, name), path.join(cacheRoot, name), {recursive: true});
+  }
+  const cacheEnv = codexEnv(temporary, '/usr/bin');
+  const expectedCacheNotice = missingDependenciesNotice({root: cacheRoot, env: cacheEnv, host: 'codex'});
+  assert.match(expectedCacheNotice, /scripts\/setup\.cjs/);
+
+  const legacyCache = spawnSync(process.execPath, [path.join(cacheRoot, 'runtime', 'mcp-legacy.cjs')], {
+    cwd: cacheRoot, env: cacheEnv, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(legacyCache.status, 1);
+  assert.equal(legacyCache.stdout, '');
+  assert.equal(legacyCache.stderr.trim(), expectedCacheNotice);
+
+  // 2. Legacy MCP with explicit custom PLUGIN_DATA includes PLUGIN_DATA in the setup command.
+  const customData = path.join(temporary, 'custom-mcp-data');
+  const customEnv = codexEnv(temporary, '/usr/bin', {PLUGIN_DATA: customData});
+  const expectedCustomNotice = missingDependenciesNotice({root: cacheRoot, env: customEnv, host: 'codex'});
+  assert.ok(expectedCustomNotice.includes(`PLUGIN_DATA=${shellQuote(customData)}`), expectedCustomNotice);
+  const legacyCustom = spawnSync(process.execPath, [path.join(cacheRoot, 'runtime', 'mcp-legacy.cjs')], {
+    cwd: cacheRoot, env: customEnv, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(legacyCustom.status, 1);
+  assert.equal(legacyCustom.stdout, '');
+  assert.equal(legacyCustom.stderr.trim(), expectedCustomNotice);
+
+  // 3. Legacy MCP outside Codex cache without PLUGIN_DATA keeps the cache/data configuration error.
+  const outsideRoot = path.join(temporary, 'outside-mcp');
+  for (const name of ['runtime', 'hooks', 'config', 'package.json', 'package-lock.json']) {
+    fs.cpSync(path.join(sourceRoot, name), path.join(outsideRoot, name), {recursive: true});
+  }
+  const legacyOutside = spawnSync(process.execPath, [path.join(outsideRoot, 'runtime', 'mcp-legacy.cjs')], {
+    cwd: outsideRoot, env: cacheEnv, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(legacyOutside.status, 1);
+  assert.match(legacyOutside.stderr, /valid cache\/data configuration/);
+
+  // 4. Portable runtime/mcp.cjs launched directly with missing dependencies prints missingDependenciesNotice.
+  const portableCodex = spawnSync(process.execPath, [path.join(cacheRoot, 'runtime', 'mcp.cjs')], {
+    cwd: cacheRoot, env: customEnv, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(portableCodex.status, 1);
+  assert.equal(portableCodex.stdout, '');
+  assert.equal(portableCodex.stderr.trim(), expectedCustomNotice);
+
+  const claudeEnv = codexEnv(temporary, '/usr/bin', {CLAUDE_PLUGIN_ROOT: cacheRoot, CLAUDE_PLUGIN_DATA: customData});
+  const portableClaude = spawnSync(process.execPath, [path.join(cacheRoot, 'runtime', 'mcp.cjs')], {
+    cwd: cacheRoot, env: claudeEnv, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(portableClaude.status, 1);
+  assert.equal(portableClaude.stdout, '');
+  assert.equal(portableClaude.stderr.trim(), missingDependenciesNotice({root: cacheRoot, env: claudeEnv}));
+});
+
+test('a Claude Code folder under .claude-work is never treated as a Codex cache by setup.cjs, postinstall or get_status, while a Codex layout with .codex-plugin still is', async t => {
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-claude-work-')));
+  t.after(() => fs.rmSync(temporary, {recursive: true, force: true}));
+
+  // 1. Claude Code install under ~/.claude-work with .claude-plugin and no .codex-plugin.
+  const claudeWorkHome = path.join(temporary, '.claude-work');
+  const claudeWorkRoot = path.join(claudeWorkHome, 'plugins', 'cache', 'agentguard', 'agentguard', '0.7.15');
+  for (const name of ['runtime', 'hooks', 'config', 'scripts', '.claude-plugin', 'package.json', 'package-lock.json']) {
+    fs.cpSync(path.join(sourceRoot, name), path.join(claudeWorkRoot, name), {recursive: true});
+  }
+  copyRegularModules(path.join(claudeWorkRoot, 'package-lock.json'), path.join(claudeWorkRoot, 'node_modules'));
+  const beforeClaude = snapshotTree(claudeWorkRoot);
+  const plainEnv = codexEnv(temporary, '/usr/bin');
+
+  assert.equal(codexCacheDataDirectory(claudeWorkRoot, plainEnv), null);
+  assert.equal(resolveCodexPluginRoot({}, {...plainEnv, PLUGIN_ROOT: claudeWorkRoot}), null);
+
+  // Also test CLAUDE_CONFIG_DIR check even if .claude-plugin were absent.
+  const claudeConfigOnlyRoot = path.join(temporary, '.claude-alt', 'plugins', 'cache', 'agentguard', 'agentguard', '0.7.15');
+  fs.mkdirSync(claudeConfigOnlyRoot, {recursive: true});
+  assert.equal(codexCacheDataDirectory(claudeConfigOnlyRoot, {...plainEnv, CLAUDE_CONFIG_DIR: path.join(temporary, '.claude-alt')}), null);
+
+  // setup.cjs refuses immediately with exact Claude message and deletes/installs nothing.
+  for (const extraEnv of [{}, {CLAUDE_CONFIG_DIR: claudeWorkHome}, {CLAUDE_PLUGIN_DATA: path.join(temporary, 'claude-data')}]) {
+    const res = spawnSync(process.execPath, [path.join(claudeWorkRoot, 'scripts', 'setup.cjs')], {
+      cwd: claudeWorkRoot,
+      env: codexEnv(temporary, '/usr/bin', extraEnv),
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    assert.equal(res.status, 1);
+    assert.equal(res.stdout, '');
+    assert.equal(res.stderr.trim(), CLAUDE_SETUP_ERROR);
+    assert.deepEqual(snapshotTree(claudeWorkRoot), beforeClaude);
+    assert.equal(fs.existsSync(path.join(claudeWorkHome, 'plugins', 'data')), false);
+  }
+
+  // postinstall prints no Codex cache notice on .claude-work (even without CLAUDE_PLUGIN_DATA set).
+  let postinstallPlainOut = '';
+  provision({
+    root: claudeWorkRoot,
+    env: plainEnv,
+    stdout: {write(chunk) { postinstallPlainOut += chunk; }},
+  });
+  assert.doesNotMatch(postinstallPlainOut, /Codex checks this folder|setup\.cjs/);
+
+  let postinstallConfigOut = '';
+  provision({
+    root: claudeWorkRoot,
+    env: {...plainEnv, CLAUDE_CONFIG_DIR: claudeWorkHome},
+    stdout: {write(chunk) { postinstallConfigOut += chunk; }},
+  });
+  assert.doesNotMatch(postinstallConfigOut, /Codex checks this folder|setup\.cjs/);
+
+  // get_status omits pluginFolder on .claude-work (no false warning about Claude Code's node_modules).
+  const claudeStatusData = path.join(temporary, 'claude-status-data');
+  fs.mkdirSync(claudeStatusData, {mode: 0o700});
+  const claudeReader = createReader({dataDir: claudeStatusData, env: {...plainEnv, PLUGIN_ROOT: claudeWorkRoot}});
+  assert.equal((await claudeReader.call('get_status')).pluginFolder, undefined);
+
+  // 2. Real Codex layout under a custom CODEX_HOME with .codex-plugin still counts as a Codex cache.
+  const codexCustomHome = path.join(temporary, '.codex-custom');
+  const codexCustomRoot = path.join(codexCustomHome, 'plugins', 'cache', 'agentguard', 'agentguard', '0.7.15');
+  const codexCustomData = path.join(codexCustomHome, 'plugins', 'data', 'agentguard-agentguard');
+  populateInstalledPlugin(codexCustomRoot);
+  assert.equal(codexCacheDataDirectory(codexCustomRoot, plainEnv), codexCustomData);
+  assert.equal(resolveCodexPluginRoot({}, {...plainEnv, PLUGIN_ROOT: codexCustomRoot}), codexCustomRoot);
+  const fakeNpm = createFakeNpm(temporary, 'ok');
+  const codexRes = spawnSync(process.execPath, [path.join(codexCustomRoot, 'scripts', 'setup.cjs')], {
+    cwd: codexCustomRoot,
+    env: codexEnv(temporary, fakeNpm.binDir),
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  assert.equal(codexRes.status, 0, codexRes.stderr);
+  assert.ok(codexRes.stdout.includes(NEXT_STEP_LINE), codexRes.stdout);
+});
+
+test('setupCommand includes PLUGIN_DATA for managed and custom data folders and omits it for the derived Codex cache folder', t => {
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-setup-cmd-')));
+  t.after(() => fs.rmSync(temporary, {recursive: true, force: true}));
+
+  // 1. Real Codex cache with derived data folder -> no PLUGIN_DATA prefix.
+  const cacheRoot = path.join(temporary, '.codex', 'plugins', 'cache', 'agentguard', 'agentguard', '0.7.15');
+  const derivedData = path.join(temporary, '.codex', 'plugins', 'data', 'agentguard-agentguard');
+  populateInstalledPlugin(cacheRoot);
+  assert.equal(setupCommand(cacheRoot, {data: derivedData, env: {HOME: temporary}}), `node ${shellQuote(path.join(cacheRoot, 'scripts', 'setup.cjs'))}`);
+
+  // 2. Codex cache with custom PLUGIN_DATA -> includes PLUGIN_DATA prefix.
+  const customData = path.join(temporary, 'custom data dir');
+  assert.equal(
+    setupCommand(cacheRoot, {data: customData, env: {HOME: temporary}}),
+    `PLUGIN_DATA=${shellQuote(customData)} node ${shellQuote(path.join(cacheRoot, 'scripts', 'setup.cjs'))}`
+  );
+
+  // 3. Managed install outside Codex cache -> includes PLUGIN_DATA prefix and works when pasted into /bin/sh.
+  const managedRoot = path.join(temporary, 'Library', 'AgentGuard', 'plugin');
+  const managedData = path.join(temporary, 'firm-data');
+  populateInstalledPlugin(managedRoot);
+  const notice = missingDependenciesNotice({root: managedRoot, env: {PLUGIN_ROOT: managedRoot, PLUGIN_DATA: managedData}});
+  const expectedCmd = `PLUGIN_DATA=${shellQuote(managedData)} node ${shellQuote(path.join(managedRoot, 'scripts', 'setup.cjs'))}`;
+  assert.equal(notice, `AgentGuard can't start: its dependencies are missing. Run ${expectedCmd} in your own terminal, then start a new session.`);
+
+  const fakeNpm = createFakeNpm(temporary, 'ok');
+  const otherDir = path.join(temporary, 'elsewhere');
+  fs.mkdirSync(otherDir);
+  const pasted = spawnSync('/bin/sh', ['-c', expectedCmd], {
+    cwd: otherDir,
+    env: {PATH: `${fakeNpm.binDir}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin`, HOME: temporary},
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  assert.equal(pasted.status, 0, pasted.stderr);
+  assert.ok(pasted.stdout.includes(EXPLICIT_DATA_NEXT_STEP_LINE), pasted.stdout);
+  assert.equal(pasted.stdout.includes('/hooks'), false);
+  const info = dependencyInfo(managedRoot);
+  validateProvision(path.join(managedData, 'dependencies', info.lockDigest), info);
+
+  // 4. Failure case: control character in data folder yields null and prints plain-words fallback.
+  assert.equal(setupCommand(managedRoot, {data: '/tmp/bad\ndata', env: {}}), null);
+  assert.equal(
+    missingDependenciesNotice({root: managedRoot, env: {PLUGIN_ROOT: managedRoot, PLUGIN_DATA: '/tmp/bad\ndata'}}),
+    "AgentGuard can't start: its dependencies are missing. Run scripts/setup.cjs from the installed plugin folder in your own terminal, then start a new session."
+  );
+});
+
+test('get_status checks pluginFolder only for a real Codex cache and setup prints the explicit PLUGIN_DATA next step outside it', async t => {
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-managed-status-')));
+  t.after(() => fs.rmSync(temporary, {recursive: true, force: true}));
+
+  // 1. Managed install with node_modules: get_status must NOT warn about pluginFolder.
+  const managedRoot = path.join(temporary, 'managed', 'plugin');
+  const managedData = path.join(temporary, 'managed-data');
+  populateInstalledPlugin(managedRoot, {withLeftoverModules: true});
+  fs.mkdirSync(managedData, {mode: 0o700});
+  const managedEnv = codexEnv(temporary, '/usr/bin', {PLUGIN_ROOT: managedRoot, PLUGIN_DATA: managedData});
+  assert.equal(resolveCodexPluginRoot({}, managedEnv), null);
+  const managedStatus = await createReader({dataDir: managedData, env: managedEnv}).call('get_status');
+  assert.equal(managedStatus.pluginFolder, undefined);
+
+  // 2. Real Codex cache install with node_modules: get_status DOES warn about node_modules.
+  const cacheRoot = path.join(temporary, '.codex', 'plugins', 'cache', 'agentguard', 'agentguard', '0.7.15');
+  const cacheData = path.join(temporary, '.codex', 'plugins', 'data', 'agentguard-agentguard');
+  populateInstalledPlugin(cacheRoot, {withLeftoverModules: true});
+  fs.mkdirSync(cacheData, {recursive: true, mode: 0o700});
+  const cacheEnv = codexEnv(temporary, '/usr/bin', {PLUGIN_ROOT: cacheRoot, PLUGIN_DATA: cacheData});
+  assert.equal(resolveCodexPluginRoot({}, cacheEnv), cacheRoot);
+  const cacheStatus = await createReader({dataDir: cacheData, env: cacheEnv}).call('get_status');
+  assert.equal(cacheStatus.pluginFolder.changed, true);
+  assert.equal(cacheStatus.pluginFolder.reason, 'node_modules');
+
+  // 3. setup.cjs prints EXPLICIT_DATA_NEXT_STEP_LINE (never /hooks) when using an explicit non-derived PLUGIN_DATA.
+  const fakeNpm = createFakeNpm(temporary, 'ok');
+  const customData = path.join(temporary, 'explicit-other-data');
+  const customRun = spawnSync(process.execPath, [path.join(cacheRoot, 'scripts', 'setup.cjs')], {
+    cwd: cacheRoot,
+    env: codexEnv(temporary, fakeNpm.binDir, {PLUGIN_DATA: customData}),
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  assert.equal(customRun.status, 0, customRun.stderr);
+  assert.equal(customRun.stdout.trim().split('\n').at(-1), EXPLICIT_DATA_NEXT_STEP_LINE);
+  assert.equal(customRun.stdout.includes('/hooks'), false);
+});
+
+test('loadDependency caches the validated resolver per process and validates a second plugin root separately', t => {
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-dep-cache-')));
+  t.after(() => fs.rmSync(temporary, {recursive: true, force: true}));
+
+  const makeRoot = (name, marker, {badSpendVersion = false} = {}) => {
+    const dir = path.join(temporary, name);
+    fs.mkdirSync(dir, {recursive: true});
+    fs.writeFileSync(path.join(dir, 'package.json'), SYNTHETIC_PKG);
+    fs.writeFileSync(path.join(dir, 'package-lock.json'), SYNTHETIC_LOCK);
+    const burnDir = path.join(dir, 'node_modules', '@agentguard-run', 'burn');
+    const spendDir = path.join(dir, 'node_modules', '@agentguard-run', 'spend');
+    fs.mkdirSync(burnDir, {recursive: true});
+    fs.mkdirSync(spendDir, {recursive: true});
+    fs.writeFileSync(path.join(burnDir, 'package.json'), JSON.stringify({
+      name: '@agentguard-run/burn', version: '0.7.6', main: 'index.js',
+      exports: {'.': './index.js', './tool-names': './tool-names.js'},
+    }) + '\n');
+    fs.writeFileSync(path.join(burnDir, 'index.js'), `module.exports = {marker: ${JSON.stringify(marker + ':burn')}};\n`);
+    fs.writeFileSync(path.join(burnDir, 'tool-names.js'), `module.exports = {marker: ${JSON.stringify(marker + ':tool-names')}};\n`);
+    fs.writeFileSync(path.join(spendDir, 'package.json'), JSON.stringify({
+      name: '@agentguard-run/spend', version: badSpendVersion ? '9.9.9' : '0.22.1', main: 'index.js',
+    }) + '\n');
+    fs.writeFileSync(path.join(spendDir, 'index.js'), `module.exports = {marker: ${JSON.stringify(marker + ':spend')}};\n`);
+    return dir;
+  };
+
+  const rootA = makeRoot('plugin-a', 'A');
+  const rootB = makeRoot('plugin-b', 'B');
+  const rootBad = makeRoot('plugin-bad', 'BAD', {badSpendVersion: true});
+  const lockA = path.join(rootA, 'package-lock.json');
+  const lockB = path.join(rootB, 'package-lock.json');
+  const env = {PLUGIN_DATA: path.join(temporary, 'data')};
+
+  const realReadFileSync = fs.readFileSync;
+  let readsA = 0, readsB = 0;
+  t.mock.method(fs, 'readFileSync', (target, options) => {
+    const resolved = path.resolve(String(target));
+    if (resolved === lockA) readsA++;
+    if (resolved === lockB) readsB++;
+    return realReadFileSync(target, options);
+  });
+
+  // Three distinct loadDependency calls on rootA read its lockfile only once.
+  assert.equal(loadDependency('@agentguard-run/spend', {root: rootA, env}).marker, 'A:spend');
+  assert.equal(loadDependency('@agentguard-run/burn', {root: rootA, env}).marker, 'A:burn');
+  assert.equal(loadDependency('@agentguard-run/burn/tool-names', {root: rootA, env}).marker, 'A:tool-names');
+  assert.equal(readsA, 1);
+
+  // A second plugin root in the same process is validated separately.
+  assert.equal(loadDependency('@agentguard-run/spend', {root: rootB, env}).marker, 'B:spend');
+  assert.equal(readsB, 1);
+  assert.equal(readsA, 1);
+
+  // Failure case: a broken third plugin root in the same process is still rejected.
+  assert.throws(() => loadDependency('@agentguard-run/spend', {root: rootBad, env}), /version differs/);
+  t.mock.restoreAll();
+
+  // Real default 1-argument loadDependency path in a fresh process: 3 calls -> 1 lockfile read.
+  const child = spawnSync(process.execPath, ['-e', `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const lock = path.resolve('package-lock.json');
+    const real = fs.readFileSync;
+    let count = 0;
+    fs.readFileSync = function (target, opts) {
+      if (path.resolve(String(target)) === lock) count++;
+      return real.apply(fs, arguments);
+    };
+    const deps = require('./runtime/dependencies.cjs');
+    deps.loadDependency('@agentguard-run/spend');
+    deps.loadDependency('@agentguard-run/burn');
+    deps.loadDependency('@agentguard-run/burn/tool-names');
+    process.stdout.write(String(count));
+  `], {cwd: sourceRoot, encoding: 'utf8', timeout: 15000});
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, '1');
+});
+
+// Third check, Dec 26 2026.
+test('setup in a source checkout with no data folder says what it needs, not that it is a Claude Code install', () => {
+  assert.throws(() => setup({root: sourceRoot, env: {}, stdout: {write() {}}, install: () => { throw new Error('must not install'); }}),
+    error => /outside the Codex plugin cache and PLUGIN_DATA is not set/.test(error.message) && !/only for Codex/.test(error.message));
 });

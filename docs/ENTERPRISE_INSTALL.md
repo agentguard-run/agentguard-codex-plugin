@@ -2,12 +2,14 @@
 
 This guide targets the OpenAI source tag `rust-v0.154.0`. IT first reviews a
 specific AgentGuard release, installs its Codex 0.154 compatibility bundle,
-and provisions its registry dependencies with `npm ci`. The five bundled
-hooks are the two tool gates, the outcome recorder, SessionStart license
-resolution and SessionEnd heartbeat cleanup, which also asks the running worker
-for the session's work receipt (one signed ledger row of counts; see "Work
-receipts" in the README). MCP and skills continue to come from the firm's
-private marketplace.
+and provisions its registry dependencies with `node scripts/setup.cjs` for a
+Codex cache installation (leaving the installed plugin folder unchanged). The
+six bundled hooks are the two tool gates, the outcome recorder,
+UserPromptSubmit prompt checking for messages from other agents, SessionStart
+license resolution and SessionEnd heartbeat cleanup, which also asks the
+running worker for the session's work receipt (one signed ledger row of counts;
+see "Work receipts" in the README). MCP and skills continue to come from the
+firm's private marketplace.
 
 Codex admits an enabled hook only when its trust status is Trusted or Managed,
 unless the operator explicitly bypasses trust. Managed hooks are enabled by
@@ -60,10 +62,13 @@ Untrusted. Equivalent formatting and explicitly written defaults need not
 change the hash.
 [Trust comparison, discovery.rs lines 794 to 825](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/hooks/src/engine/discovery.rs#L794).
 
-The hash does not include the bytes of a referenced script or its imported
-modules. Editing only those files does not trigger Modified. IT must preserve
-its reviewed release and file integrity independently. This is evidence of a
-changed hook definition, not a signature over the executable bundle.
+In Codex 0.154.0, that definition hash did not include the bytes of a
+referenced script or its imported modules. Current Codex also checks the
+contents of an installed plugin folder. The trust values printed by
+`scripts/print-trust-state.cjs` cover the definition hash only and have not
+been validated against current Codex. IT must preserve its reviewed release
+and file integrity independently and check its trust configuration against the
+Codex version it deploys.
 [The complete hashed identity, discovery.rs lines 766 to 791](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/hooks/src/engine/discovery.rs#L766).
 
 ## Path B: managed hooks through macOS MDM
@@ -71,10 +76,11 @@ changed hook definition, not a signature over the executable bundle.
 Use this path when the firm controls which hook definitions run. Put the
 reviewed, provisioned compatibility bundle at `/Library/AgentGuard/plugin`
 and a reviewed Node.js 22 executable at `/Library/AgentGuard/node/bin/node`.
-Keep the complete bundle: the three tool scripts and both session lifecycle
-scripts import files from `runtime`, and the runtime needs its policy defaults,
-manifest, lockfile and dependencies. IT owns the executable files; each user
-owns their separate data directory.
+Keep the complete bundle: all six hook scripts (the three tool scripts, the
+prompt hook and both session lifecycle scripts) import files from `runtime`,
+and the runtime needs its policy defaults, manifest, lockfile and
+dependencies. IT owns the executable files; each user owns their separate data
+directory.
 
 The example assumes the private marketplace is named `firm`. Its plugin data
 is `${CODEX_HOME:-$HOME/.codex}/plugins/data/agentguard-firm`, matching the
@@ -108,6 +114,13 @@ matcher = ".*"
 [[hooks.PostToolUse.hooks]]
 type = "command"
 command = 'env PLUGIN_ROOT="/Library/AgentGuard/plugin" PLUGIN_DATA="${CODEX_HOME:-$HOME/.codex}/plugins/data/agentguard-firm" /Library/AgentGuard/node/bin/node /Library/AgentGuard/plugin/hooks/receipt.cjs'
+timeout = 2
+
+[[hooks.UserPromptSubmit]]
+
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = 'env PLUGIN_ROOT="/Library/AgentGuard/plugin" PLUGIN_DATA="${CODEX_HOME:-$HOME/.codex}/plugins/data/agentguard-firm" /Library/AgentGuard/node/bin/node /Library/AgentGuard/plugin/hooks/prompt-submit.cjs'
 timeout = 2
 
 [[hooks.SessionStart]]

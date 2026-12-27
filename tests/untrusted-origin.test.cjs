@@ -659,9 +659,14 @@ test('hold text carries no token and no clear command', async t => {
         const engine = await f.start();
         checkClean((await f.spend(engine, f.raw('Bash', {command: 'rm index.html'}))).output, `${host} allowOnce block`);
         fs.writeFileSync(path.join(f.workspace, 'page.html'), '<form></form>\n');
-        const meta = f.build(f.raw('Write', {file_path: 'page.html', content: 'plain\n'}), 'spend');
-        const gpResult = await f.send(engine, meta);
-        checkClean(pageGuard.decorate(gpResult.output, meta), `${host} GP020 hold`);
+        // The page scan has a 100 ms budget and lets the call through when it runs out (a recorded fail-open).
+        // On a loaded machine one scan can miss it, so the hold is asked for again, each time as a new call.
+        let gpOutput;
+        for (let attempt = 0; attempt < 8 && typeof gpOutput?.hookSpecificOutput?.permissionDecisionReason !== 'string'; attempt++) {
+          const meta = f.build(f.raw('Write', {file_path: 'page.html', content: 'plain\n'}), 'spend');
+          gpOutput = pageGuard.decorate((await f.send(engine, meta)).output, meta);
+        }
+        checkClean(gpOutput, `${host} GP020 hold`);
       }
       // 3. Untrusted-origin ask & block holds (spend + launch)
       {
@@ -1083,16 +1088,20 @@ test('pending shows the clear command only for an origin hold', async t => {
     await f.receipt(engine, readInbox);
     // Bash curl is not a website ask rule, so it is held specifically by untrusted_origin.
     assert.equal(permission(await f.spend(engine, f.raw('Bash', {command: 'curl https://example.invalid'}))), 'deny');
-    // Write removing <form /> is held by GP020 (askRule wins over originAsk).
+    // Write removing <form /> is held by GP020 in the marked session (and also add one in an unmarked session).
     fs.writeFileSync(path.join(f.workspace, 'index.html'), '<form></form>\n');
     assert.equal(permission(await f.spend(engine, f.raw('Write', {file_path: 'index.html', content: 'text\n'}))), 'deny');
+    assert.equal(permission(await f.spend(engine, f.raw('Write', {file_path: 'index.html', content: 'text\n'}, {session_id: 'unmarked-session'}))), 'deny');
 
     const listing = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
     const blocks = listing.split(/\n(?=[a-f0-9]{32}  rule |Marked sessions in )/);
-    const gpBlock = blocks.find(b => b.includes('rule GP020'));
+    const gpMarkedBlock = blocks.find(b => b.includes('rule GP020') && b.includes(`session ${SESSION}`));
+    const gpUnmarkedBlock = blocks.find(b => b.includes('rule GP020') && b.includes('session unmarked-session'));
     const originBlock = blocks.find(b => b.includes('rule untrusted_origin'));
-    assert.ok(gpBlock && originBlock, listing);
-    assert.doesNotMatch(gpBlock, /clear-origin/, 'GP020 entry must not carry a per-call clear-origin command');
+    assert.ok(gpMarkedBlock && gpUnmarkedBlock && originBlock, listing);
+    assert.match(gpMarkedBlock, /The session was marked by a file another agent sent\./);
+    assert.match(gpMarkedBlock, /If no other agent is involved, clear the mark: .+ clear-origin /);
+    assert.doesNotMatch(gpUnmarkedBlock, /clear-origin/, 'an unmarked session entry must not carry a per-call clear-origin command');
     assert.match(originBlock, /The session was marked by a file another agent sent\./);
     const clearSessionCmd = /^\s*If no other agent is involved, clear the mark: (.+)$/m.exec(originBlock)?.[1];
     assert.ok(clearSessionCmd, originBlock);
@@ -1136,7 +1145,7 @@ test('approval lasts five minutes from the approval', async t => {
   const t1 = policyApproval.requestApproval(f.data, m1, config, 0, 'network');
   const msg = await policyCli.run(['approve', t1], {data: f.data, now: 290_000});
   assert.equal(msg, 'Approved once for that exact call. Ask the agent to retry it within five minutes.');
-  assert.equal(policyApproval.consume(f.data, m1, config, 305_000), true);
+  assert.ok(policyApproval.consume(f.data, m1, config, 305_000), 'the approved call is admitted (the answer also says when the hold was requested)');
 
   // Held at 0, approved at 290 s, consumed at 591 s -> fails (five minutes after 290 s is 590 s).
   const m2 = callMeta('two');
@@ -1190,9 +1199,9 @@ test('a 0.7.14 ticket file still approves and consumes', async t => {
 
   await policyCli.run(['approve', tokenA], {data: f.data, now: t0 + 290_000});
   await policyCli.run(['approve', tokenB], {data: f.data, now: t0 + 290_000});
-  assert.equal(policyApproval.consume(f.data, metaA, config, t0 + 305_000), true);
+  assert.ok(policyApproval.consume(f.data, metaA, config, t0 + 305_000), 'the approved call is admitted (the answer also says when the hold was requested)');
   assert.equal(policyApproval.consume(f.data, metaA, config, t0 + 305_000), false);
-  assert.equal(policyApproval.consume(f.data, metaB, config, t0 + 305_000), true);
+  assert.ok(policyApproval.consume(f.data, metaB, config, t0 + 305_000), 'the approved call is admitted (the answer also says when the hold was requested)');
   assert.equal(policyApproval.consume(f.data, metaB, config, t0 + 305_000), false);
 });
 
@@ -1243,7 +1252,8 @@ test('approval binding', t => {
       assert.equal(consumeFn(data, meta, otherPolicy, t0 + 2000), false);
 
       // Exact match consumes once and never twice.
-      assert.equal(consumeFn(data, meta, policy, t0 + 2000), true);
+      // The admitting answer is truthy (it also says when the hold was requested); every refusal is exactly false.
+      assert.ok(consumeFn(data, meta, policy, t0 + 2000));
       assert.equal(consumeFn(data, meta, policy, t0 + 2000), false);
     }), {numRuns, seed: 20261226});
   };
@@ -1326,7 +1336,7 @@ test('codex block text points to pending and is true', t => {
   assert.equal(afterDecision, 'allow');
 });
 
-test('claude block text unchanged', async t => {
+test('claude block text names the cause and points to pending', async t => {
   const f = hostFixture(t, 'claude-code', {version: 1, mode: 'enforce', untrustedOrigin: {action: 'block'}});
   fs.writeFileSync(f.transcript, JSON.stringify({type: 'assistant', uuid: 'u1', timestamp: new Date().toISOString(), message: {id: 'm1', model: 'haiku', usage: {input_tokens: 5, output_tokens: 0}, content: []}}) + '\n');
   const engine = await f.start();
@@ -1334,13 +1344,28 @@ test('claude block text unchanged', async t => {
   await f.spend(engine, inbox);
   await f.receipt(engine, inbox);
 
+  const expectedPrefix = common.ownerCommandPrefix({data: f.data, host: 'claude-code'});
+  const expectedText = `This request came from another agent's message. AgentGuard does not run it. The session was marked by the tool ${INBOX}. Send your own message in this session to continue, or see how to clear the mark in your own terminal: ${expectedPrefix} pending`;
+
   const spendBlocked = await f.spend(engine, f.raw('Bash', {command: 'npm publish'}));
   assert.equal(permission(spendBlocked), 'deny');
-  assert.equal(spendBlocked.output.hookSpecificOutput.permissionDecisionReason, `untrusted_origin ${origin.BLOCK_TEXT}`);
+  assert.equal(spendBlocked.output.hookSpecificOutput.permissionDecisionReason, expectedText);
 
   const launchBlocked = await f.burnGate(engine, f.raw('Agent', {subagent_type: 'search', prompt: 'x'}, {permission_mode: 'default'}));
   assert.equal(permission(launchBlocked), 'deny');
-  assert.equal(launchBlocked.output.hookSpecificOutput.permissionDecisionReason, origin.BLOCK_TEXT);
+  assert.equal(launchBlocked.output.hookSpecificOutput.permissionDecisionReason, expectedText);
+
+  // The printed pending command runs as pasted from another directory.
+  const otherDir = path.join(f.base, 'other'), cleanHome = path.join(f.base, 'clean-home');
+  for (const dir of [otherDir, cleanHome]) fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  const pendingCmd = extractPendingCommand(spendBlocked.output.hookSpecificOutput.permissionDecisionReason);
+  const res = spawnSync('/bin/sh', ['-c', pendingCmd], {cwd: otherDir, env: cleanOperatorEnv(cleanHome), encoding: 'utf8', timeout: 10000});
+  assert.equal(res.status, 0, res.stderr);
+  assert.ok(res.stdout.includes(`Marked sessions in ${f.data}: 1.`), res.stdout);
+
+  // Failure/fallback case: null prefix prints plain words without a command.
+  const fallback = origin.originClaudeBlockText(INBOX, null);
+  assert.equal(fallback, `This request came from another agent's message. AgentGuard does not run it. The session was marked by the tool ${INBOX}. Send your own message in this session to continue. ${common.OWNER_FALLBACK}`);
 });
 
 test('no shipped file matches a default marker', () => {
@@ -1426,8 +1451,14 @@ test('the hold text and every policy-cli message match no default marker', async
     check(`${host} website ask`, (await f.spend(engine, f.raw('Bash', {command: 'npm publish'}))).output.hookSpecificOutput.permissionDecisionReason, strip);
     check(`${host} allowOnce hold`, (await f.spend(engine, f.raw('Bash', {command: 'rm page.html'}))).output.hookSpecificOutput.permissionDecisionReason, strip);
     fs.writeFileSync(path.join(f.workspace, 'p.html'), '<form></form>\n');
-    const gpMeta = f.build(f.raw('Write', {file_path: 'p.html', content: 'x\n'}), 'spend');
-    check(`${host} GP020 hold`, pageGuard.decorate((await f.send(engine, gpMeta)).output, gpMeta).hookSpecificOutput.permissionDecisionReason, strip);
+    // The page scan has a 100 ms budget and lets the call through when it runs out (a recorded fail-open). On a
+    // loaded machine one scan can miss it, so the hold is asked for again, each time as a new call.
+    let gpReason;
+    for (let attempt = 0; attempt < 8 && typeof gpReason !== 'string'; attempt++) {
+      const gpMeta = f.build(f.raw('Write', {file_path: 'p.html', content: 'x\n'}), 'spend');
+      gpReason = pageGuard.decorate((await f.send(engine, gpMeta)).output, gpMeta).hookSpecificOutput?.permissionDecisionReason;
+    }
+    check(`${host} GP020 hold`, gpReason, strip);
     check(`${host} peer send hold`, (await f.spend(engine, f.raw(SEND, {to: 'bob/api', message: 'hi'}))).output.hookSpecificOutput.permissionDecisionReason, strip);
 
     for (const tool of ['mcp__relay__check_inbox', origin.PROMPT_TOOL, origin.TRANSCRIPT_TOOL, origin.PEER_TOOL, 'Read']) {
@@ -1514,4 +1545,385 @@ test('a held call whose session id reads "all" never prints a clear-everything c
   const listing = await policyCli.run(['pending'], {data, sessionId: 'policy-cli', host: 'codex', now});
   assert.match(listing, /session all/);
   assert.doesNotMatch(listing, /clear the mark: .*clear-origin 'all'/);
+});
+
+// Pass 2 fixes
+test('longest combined hold with 200-char tool name and 180-char paths still ends with a runnable pending command', async t => {
+  const saved = {...process.env};
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-long-hold-')));
+  const longData = path.join(base, 'd'.repeat(60), 'e'.repeat(60), 'f'.repeat(60));
+  const longPlugin = path.join(base, 'p'.repeat(60), 'q'.repeat(60), 'r'.repeat(60));
+  const ws = path.join(base, 'ws'), burnDir = path.join(base, 'burn'), claudeDir = path.join(base, 'claude');
+  const otherDir = path.join(base, 'other'), cleanHome = path.join(base, 'clean-home');
+  assert.ok(longData.length >= 180 && longPlugin.length >= 180);
+  for (const dir of [longData, longPlugin, ws, burnDir, claudeDir, otherDir, cleanHome, path.join(ws, '.git')]) {
+    fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  }
+  for (const name of ['runtime', 'config', 'package.json']) {
+    fs.cpSync(path.join(root, name), path.join(longPlugin, name), {recursive: true});
+  }
+  const transcript = path.join(ws, 'session.jsonl');
+  fs.writeFileSync(transcript, JSON.stringify({type: 'assistant', uuid: 'u1', timestamp: new Date().toISOString(), message: {id: 'm1', model: 'haiku', usage: {input_tokens: 150, output_tokens: 0}, content: []}}) + '\n');
+  const sidecarDir = path.join(ws, 'session', 'subagents');
+  fs.mkdirSync(sidecarDir, {recursive: true});
+  fs.writeFileSync(path.join(sidecarDir, 'agent-child1.meta.json'), JSON.stringify({spawnDepth: 1, agentType: 'search'}));
+
+  for (const key of ['PLUGIN_ROOT', 'PLUGIN_DATA', 'CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA', 'AGENTGUARD_PLUGIN_POLICY', 'CLAUDE_PROJECT_DIR', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID']) delete process.env[key];
+  Object.assign(process.env, {
+    CLAUDE_PLUGIN_ROOT: root, CLAUDE_PLUGIN_DATA: longData, CLAUDE_CONFIG_DIR: claudeDir,
+    AGENTGUARD_HOME: burnDir, AGENTGUARD_LICENSE_KEY: '', AGENTGUARD_NOTIFY_SUPPRESS: '1', AGENTGUARD_CROSS_ANCHOR: '0',
+  });
+  const policy = {
+    version: 1, mode: 'enforce', max_depth: 1,
+    helper_models: {enabled: true, token_budget: 100, helper_types: ['fork'], keep_types: [], model: 'haiku'},
+  };
+  fs.writeFileSync(path.join(longData, 'policy.json'), JSON.stringify(policy));
+  const engine = new Engine({licenseReader: free});
+  await engine.init();
+  t.after(async () => {
+    await engine.close();
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    fs.rmSync(common.locations(longData).ipc, {recursive: true, force: true});
+    fs.rmSync(base, {recursive: true, force: true});
+  });
+
+  const longTool = 'mcp__very_long_server_name__' + 'x'.repeat(172);
+  assert.equal(longTool.length, 200);
+  origin.writeState(longData, SESSION, {tainted: true, since: new Date().toISOString(), originTool: longTool, delegationEntryHash: null});
+  const longCli = path.join(longPlugin, 'runtime', 'policy-cli.cjs');
+  engine.commandPrefix = meta => common.ownerCommandPrefix({data: longData, host: meta.host, cliPath: longCli});
+
+  const rawLaunch = {
+    session_id: SESSION, tool_use_id: 'call_long_1', tool_name: 'Agent', cwd: ws, transcript_path: transcript,
+    agent_id: 'child1', permission_mode: 'dontAsk',
+    tool_input: {subagent_type: 'fork', model: 'sonnet', prompt: 'x'},
+  };
+  const built = {...common.metadata(rawLaunch, 'burn'), host: 'claude-code', permissionMode: 'dontAsk'};
+  const copy = {...built}, working = common.takeWorking(copy);
+  const res = await engine.handle({meta: copy, ...(Object.keys(working).length ? {working} : {}), transcriptPath: transcript, workingDirectory: ws});
+  assert.equal(permission(res), 'deny');
+  const reason = res.output.hookSpecificOutput.permissionDecisionReason;
+  assert.ok(reason.length > 700 && reason.length <= 2000, `expected length in (700, 2000], got ${reason.length}`);
+  assert.match(reason, /depth 2\. Your depth limit is 1\./);
+  assert.match(reason, /Choose haiku for this helper\./);
+  assert.ok(reason.includes(`the tool ${longTool.slice(0, 77)}...`), reason);
+  assert.equal(reason.includes(longTool), false, 'full 200-char tool name must be capped at 80 chars');
+
+  const pendingCmd = extractPendingCommand(reason);
+  assert.ok(pendingCmd.includes(longData) && pendingCmd.includes(longCli), pendingCmd);
+  const pasted = spawnSync('/bin/sh', ['-c', pendingCmd], {cwd: otherDir, env: cleanOperatorEnv(cleanHome), encoding: 'utf8', timeout: 10000});
+  assert.equal(pasted.status, 0, pasted.stderr);
+  assert.equal(pasted.stderr, '');
+  assert.match(pasted.stdout, /rule max_depth  tool Agent/);
+  assert.match(pasted.stdout, /Approve once:/);
+
+  // Boundary/failure checks for describeOriginTool and deny().
+  assert.equal(origin.describeOriginTool('a'.repeat(80)), 'the tool ' + 'a'.repeat(80));
+  assert.equal(origin.describeOriginTool('a'.repeat(81)), 'the tool ' + 'a'.repeat(77) + '...');
+  assert.equal(origin.describeOriginTool('\x1b[31m' + 'b'.repeat(200) + '\n'), 'the tool ' + 'b'.repeat(77) + '...');
+  assert.equal(common.deny('z'.repeat(2500)).hookSpecificOutput.permissionDecisionReason.length, 2000);
+});
+
+test('allow-once holds use a plain lead, include origin cause when marked, and Codex block omits raw untrusted_origin prefix', async t => {
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+  const f = hostFixture(t, 'codex', websitePolicy);
+  const engine = await f.start();
+
+  // Unmarked allow-once hold: plain lead, no raw command_rule: prefix.
+  const unmarked = await f.spend(engine, f.raw('Bash', {command: 'rm page.html'}));
+  assert.equal(permission(unmarked), 'deny');
+  const unmarkedReason = unmarked.output.hookSpecificOutput.permissionDecisionReason;
+  assert.match(unmarkedReason, /^AgentGuard rule page-delete stopped this call\. To allow once, run this in your own terminal/);
+  assert.doesNotMatch(unmarkedReason, /command_rule:/);
+
+  // Marked allow-once hold: includes cause sentence between lead and instruction.
+  const inbox = f.raw(INBOX, {});
+  await f.spend(engine, inbox);
+  await f.receipt(engine, inbox);
+  const marked = await f.spend(engine, f.raw('Bash', {command: 'rm other.html'}));
+  assert.equal(permission(marked), 'deny');
+  const markedReason = marked.output.hookSpecificOutput.permissionDecisionReason;
+  assert.match(markedReason, new RegExp(`^AgentGuard rule page-delete stopped this call\\. The session was marked by the tool ${INBOX}\\. To allow once, run this in your own terminal`));
+  assert.doesNotMatch(markedReason, /command_rule:|untrusted_origin/);
+
+  // Codex block refusal: no raw untrusted_origin prefix on fresh call or duplicate replay.
+  fs.writeFileSync(path.join(f.data, 'policy.json'), JSON.stringify({version: 1, mode: 'enforce', untrustedOrigin: {action: 'block'}}));
+  const blockedCall = f.raw('Bash', {command: 'npm publish'});
+  const firstBlock = await f.spend(engine, blockedCall);
+  assert.equal(permission(firstBlock), 'deny');
+  assert.match(firstBlock.output.hookSpecificOutput.permissionDecisionReason, /^This request came from another agent's message\. AgentGuard does not run it\./);
+  assert.doesNotMatch(firstBlock.output.hookSpecificOutput.permissionDecisionReason, /^untrusted_origin\b/);
+  const replayBlock = await f.spend(engine, blockedCall);
+  assert.equal(replayBlock.output.hookSpecificOutput.permissionDecisionReason, firstBlock.output.hookSpecificOutput.permissionDecisionReason);
+});
+
+test('approving and running an allow-once hold in a marked session records approved_by owner and clears the mark, while approving a different call does not', async t => {
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+  const f = hostFixture(t, 'codex', websitePolicy);
+  const engine = await f.start();
+  const rows = () => fs.readFileSync(path.join(f.data, 'ledger', 'decisions.ndjson'), 'utf8').trim().split('\n').map(JSON.parse);
+
+  const inbox = f.raw(INBOX, {});
+  await f.spend(engine, inbox);
+  await f.receipt(engine, inbox);
+  assert.equal(origin.readState(f.data, SESSION).tainted, true);
+
+  const targetCall = f.raw('Bash', {command: 'rm page.html'});
+  const differentCall = f.raw('Bash', {command: 'rm different.html'});
+  assert.equal(permission(await f.spend(engine, targetCall)), 'deny');
+  const targetToken = policyApproval.pending(f.data)[0].token;
+  assert.equal(permission(await f.spend(engine, differentCall)), 'deny');
+  const tickets = policyApproval.pending(f.data);
+  assert.equal(tickets.length, 2);
+  const differentToken = tickets.find(item => item.token !== targetToken).token;
+
+  // Approving a different call does not admit targetCall or clear the mark.
+  policyApproval.approve(f.data, differentToken);
+  assert.equal(permission(await f.spend(engine, {...targetCall, tool_use_id: 'retry-wrong-approval'})), 'deny');
+  assert.equal(origin.readState(f.data, SESSION).tainted, true);
+
+  // Approving targetCall alone does not clear the mark before it runs.
+  policyApproval.approve(f.data, targetToken);
+  assert.equal(origin.readState(f.data, SESSION).tainted, true);
+
+  // Running the approved targetCall records approved_by: owner and clears the mark on receipt.
+  const retry = {...targetCall, tool_use_id: 'retry-approved-once'};
+  assert.equal(permission(await f.spend(engine, retry)), 'allow');
+  assert.equal(rows().at(-1).decision.plugin.approved_by, 'owner');
+  await f.receipt(engine, retry);
+  const outcomeRow = rows().filter(row => row.decision.plugin.event === 'outcome').at(-1).decision;
+  assert.equal(outcomeRow.plugin.approved_by, 'owner');
+  assert.equal(origin.readState(f.data, SESSION).tainted, false);
+  assert.equal(rows().at(-1).decision.plugin.event, 'origin_cleared');
+  assert.equal(rows().at(-1).decision.plugin.clearedBy, 'owner_approval');
+  await engine.flush();
+  assert.equal((await createReader({dataDir: f.data}).call('verify_chain', {})).ok, true);
+
+  // Security check: allowOnce cannot bypass untrustedOrigin.action === 'block'.
+  fs.writeFileSync(path.join(f.data, 'policy.json'), JSON.stringify({...websitePolicy, untrustedOrigin: {action: 'block'}}));
+  origin.writeState(f.data, 'block-session', {tainted: true, since: new Date().toISOString(), originTool: INBOX, delegationEntryHash: null});
+  const beforePending = policyApproval.pending(f.data).length;
+  assert.equal(permission(await f.spend(engine, f.raw('Bash', {command: 'rm page.html'}, {session_id: 'block-session'}))), 'deny');
+  assert.equal(policyApproval.pending(f.data).length, beforePending, 'untrustedOrigin block must not issue an allowOnce ticket');
+});
+
+test('ask-rule lead uses plain approval wording and explains network as shell and connector calls', async t => {
+  const strictPolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/strict.json'), 'utf8'));
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+
+  for (const host of ['codex', 'claude-code']) {
+    const f = hostFixture(t, host, strictPolicy);
+    const engine = await f.start();
+    const netRes = await f.spend(engine, f.raw('Bash', {command: 'pwd'}));
+    const netReason = netRes.output.hookSpecificOutput.permissionDecisionReason;
+    assert.ok(netReason.startsWith('AgentGuard network (shell and connector calls) requires your approval.'), `${host}: ${netReason}`);
+    assert.doesNotMatch(netReason, /operator confirmation/);
+
+    fs.writeFileSync(path.join(f.data, 'policy.json'), JSON.stringify(websitePolicy));
+    const deployRes = await f.spend(engine, f.raw('Bash', {command: 'vercel deploy'}));
+    const deployReason = deployRes.output.hookSpecificOutput.permissionDecisionReason;
+    assert.ok(deployReason.startsWith('AgentGuard deploy requires your approval.'), `${host}: ${deployReason}`);
+    assert.doesNotMatch(deployReason, /operator confirmation/);
+  }
+});
+
+test('approve errors explain bad format, missing token with folder name, already approved, expired, and unreadable without raw file errors', async t => {
+  const f = hostFixture(t, 'codex');
+  const config = {version: 1, mode: 'enforce'};
+  const t0 = 1_000_000;
+
+  // 1. Bad format
+  for (const bad of ['', 'abc', 'z'.repeat(32), '../bad']) {
+    await assert.rejects(
+      policyCli.run(['approve', bad], {data: f.data, now: t0}),
+      error => {
+        assert.equal(error.message, 'Invalid approval token. Run pending to copy the exact approve command.');
+        return true;
+      }
+    );
+  }
+
+  // 2. Missing token (or wrong folder / already consumed) names the folder, no ENOENT.
+  await assert.rejects(
+    policyCli.run(['approve', '0'.repeat(32)], {data: f.data, now: t0}),
+    error => {
+      assert.ok(error.message.includes(f.data), error.message);
+      assert.match(error.message, /No held call matches that token in .*Run pending from the hold message/);
+      assert.doesNotMatch(error.message, /ENOENT/);
+      return true;
+    }
+  );
+
+  // 3. Already approved vs expired give distinct next steps.
+  const token = policyApproval.requestApproval(f.data, {sessionId: 's1', toolName: 'Bash', inputDigest: 'a'.repeat(64)}, config, t0, 'network');
+  await policyCli.run(['approve', token], {data: f.data, now: t0 + 10_000});
+  await assert.rejects(
+    policyCli.run(['approve', token], {data: f.data, now: t0 + 20_000}),
+    error => {
+      assert.equal(error.message, 'That call is already approved. Ask the agent to retry it within five minutes.');
+      return true;
+    }
+  );
+  // Once five minutes after approval pass, it reports expired instead of already approved.
+  await assert.rejects(
+    policyCli.run(['approve', token], {data: f.data, now: t0 + 400_000}),
+    error => {
+      assert.equal(error.message, 'That held call expired. Ask the agent to retry it, then run pending again.');
+      return true;
+    }
+  );
+
+  // Unapproved expired ticket also reports expired.
+  const expiredToken = policyApproval.requestApproval(f.data, {sessionId: 's2', toolName: 'Bash', inputDigest: 'b'.repeat(64)}, config, t0, 'network');
+  await assert.rejects(
+    policyCli.run(['approve', expiredToken], {data: f.data, now: t0 + 301_000}),
+    error => {
+      assert.equal(error.message, 'That held call expired. Ask the agent to retry it, then run pending again.');
+      return true;
+    }
+  );
+
+  // 4. Corrupt/unreadable ticket never leaks SyntaxError or raw fs error.
+  const corruptToken = 'c'.repeat(32);
+  fs.writeFileSync(path.join(f.data, 'policy-approvals', `${corruptToken}.json`), '{broken', {mode: 0o600});
+  await assert.rejects(
+    policyCli.run(['approve', corruptToken], {data: f.data, now: t0}),
+    error => {
+      assert.ok(error.message.includes(f.data), error.message);
+      assert.match(error.message, /Could not read that held call/);
+      assert.doesNotMatch(error.message, /SyntaxError|Unexpected token|ENOENT|EACCES/);
+      return true;
+    }
+  );
+});
+
+test('pending shows cause and per-session clear-origin for any rule in a marked session, and omits them for unmarked sessions', async t => {
+  const f = hostFixture(t, 'codex');
+  const config = {version: 1, mode: 'enforce'};
+  const now = Date.now();
+  origin.writeState(f.data, 'marked-s', {tainted: true, since: new Date(now).toISOString(), originTool: INBOX, delegationEntryHash: null});
+  policyApproval.requestApproval(f.data, {sessionId: 'marked-s', toolName: 'Bash', inputDigest: '1'.repeat(64)}, config, now, 'network');
+  policyApproval.requestApproval(f.data, {sessionId: 'marked-s', toolName: 'Bash', inputDigest: '2'.repeat(64)}, config, now, 'page-delete');
+  policyApproval.requestApproval(f.data, {sessionId: 'clean-s', toolName: 'Bash', inputDigest: '3'.repeat(64)}, config, now, 'network');
+
+  const listing = await policyCli.run(['pending'], {data: f.data, host: 'codex', now});
+  const blocks = listing.split(/\n(?=[a-f0-9]{32}  rule |Marked sessions in )/);
+  const netMarked = blocks.find(b => b.includes('rule network') && b.includes('session marked-s'));
+  const delMarked = blocks.find(b => b.includes('rule page-delete') && b.includes('session marked-s'));
+  const netClean = blocks.find(b => b.includes('rule network') && b.includes('session clean-s'));
+  assert.ok(netMarked && delMarked && netClean, listing);
+  for (const block of [netMarked, delMarked]) {
+    assert.match(block, new RegExp(`The session was marked by the tool ${INBOX}\\.`));
+    assert.match(block, /If no other agent is involved, clear the mark: .+ clear-origin 'marked-s'/);
+  }
+  assert.doesNotMatch(netClean, /The session was marked|clear-origin/);
+});
+
+test('empty pending mentions five-minute expiry and mismatched clear-origin id reports how many sessions are marked', async t => {
+  const f = hostFixture(t, 'codex');
+  const empty = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+  assert.ok(empty.includes('Held calls expire after five minutes; ask the agent to retry if yours expired.'), empty);
+
+  // Zero marked sessions: standard "No marked session to clear" message.
+  assert.equal(
+    await policyCli.run(['clear-origin', 'missing-s'], {data: f.data, host: 'codex'}),
+    `No marked session to clear in ${f.data}.\nIf your host uses another folder, run the command shown in the hold message.`
+  );
+
+  // One marked session, wrong id: reports 1 marked session exists.
+  origin.writeState(f.data, 'real-s1', {tainted: true, since: new Date().toISOString(), originTool: INBOX, delegationEntryHash: null});
+  assert.equal(
+    await policyCli.run(['clear-origin', 'typo-s1'], {data: f.data, host: 'codex'}),
+    `No marked session matched that id in ${f.data} (1 marked session exists there). Check the id with pending, or use clear-origin all.`
+  );
+
+  // Two marked sessions, wrong id (via worker request path too): reports 2 marked sessions exist.
+  origin.writeState(f.data, 'real-s2', {tainted: true, since: new Date().toISOString(), originTool: 'Read', delegationEntryHash: null});
+  assert.equal(
+    await policyCli.run(['clear-origin', 'typo-s2'], {data: f.data, host: 'codex', request: async () => ({cleared: 0})}),
+    `No marked session matched that id in ${f.data} (2 marked sessions exist there). Check the id with pending, or use clear-origin all.`
+  );
+});
+
+// Second pass, Dec 26 2026: with requests from other agents set to block, a call that another rule also refuses
+// must still tell the person why the session refuses and where to look, on both hosts, and offer no approval.
+test('block mode plus an allow-once rule: the refusal names the mark and points to pending, and no ticket is offered', async t => {
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+  for (const host of ['codex', 'claude-code']) {
+    const f = hostFixture(t, host, {...websitePolicy, untrustedOrigin: {action: 'block'}});
+    const engine = await f.start();
+    const inbox = f.raw(INBOX, {});
+    await f.spend(engine, inbox); await f.receipt(engine, inbox, {content: 'x'});
+    const result = await f.spend(engine, f.raw('Bash', {command: 'rm index.html'}));
+    const reason = result.output.hookSpecificOutput.permissionDecisionReason;
+    assert.equal(result.output.hookSpecificOutput.permissionDecision, 'deny', host);
+    assert.match(reason, /page-delete/, host);
+    assert.match(reason, /This request came from another agent's message\. AgentGuard does not run it\./, host);
+    assert.match(reason, /The session was marked by the tool mcp__relay__check_inbox\./, host);
+    assert.match(reason, / pending$/, `${host}: the command is the last thing in the message`);
+    assert.doesNotMatch(reason, /clear-origin|[a-f0-9]{32}|To allow once/, host);
+    assert.deepEqual(policyApproval.pending(f.data), [], `${host}: block mode offers no approval ticket`);
+  }
+});
+
+test('pending does not offer to clear a mark that is already cleared', async t => {
+  const f = hostFixture(t, 'codex');
+  const engine = await f.start();
+  const inbox = f.raw(INBOX, {});
+  await f.spend(engine, inbox); await f.receipt(engine, inbox, {content: 'x'});
+  const held = await f.spend(engine, f.raw('Bash', {command: 'pwd'}));
+  assert.equal(held.output.hookSpecificOutput.permissionDecision, 'deny');
+  const before = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+  assert.match(before, /clear the mark: .* clear-origin 'origin-session'/);
+  const cleared = await policyCli.run(['clear-origin', 'all'], {data: f.data, host: 'codex', request: message => engine.clearOrigins(message.sessionId)});
+  assert.match(cleared, /^Cleared 1 marked session/);
+  const after = await policyCli.run(['pending'], {data: f.data, host: 'codex'});
+  assert.match(after, /The mark on this session is already cleared\. Ask the agent to retry the call; this entry expires by itself\./);
+  assert.doesNotMatch(after, /clear the mark:/);
+  assert.match(after, /Marked sessions in .*: 0\./);
+  // And the retry is no longer held.
+  const retry = await f.spend(engine, f.raw('Bash', {command: 'pwd'}));
+  assert.notEqual(retry.output.hookSpecificOutput?.permissionDecision, 'deny');
+});
+
+// Third check, Dec 26 2026 (each reproduced before the fix).
+test('a blocked node one-liner spelled with backslashes and no quotes is still stopped', async t => {
+  for (const host of ['codex', 'claude-code']) {
+    const f = hostFixture(t, host);
+    const engine = await f.start();
+    for (const command of ['n\\ode -e console.log(/policy-approval/.source)', 'node -\\e console.log(/policy-approval/.source)']) {
+      const result = await f.spend(engine, f.raw('Bash', {command}));
+      assert.equal(result.output.hookSpecificOutput?.permissionDecision, 'deny', `${host}: ${command}`);
+      assert.match(result.output.hookSpecificOutput.permissionDecisionReason, /built_in:policy_cli/, `${host}: ${command}`);
+    }
+    // An ordinary one-liner that names nothing of ours still runs.
+    const plain = await f.spend(engine, f.raw('Bash', {command: 'node -e console.log(1)'}));
+    assert.notEqual(plain.output.hookSpecificOutput?.permissionDecision, 'deny', host);
+  }
+});
+
+test('an approval given before a session was marked runs that one call and leaves the mark in place', async t => {
+  const websitePolicy = JSON.parse(fs.readFileSync(path.join(root, 'runtime/presets/website.json'), 'utf8'));
+  const f = hostFixture(t, 'codex', websitePolicy);
+  const engine = await f.start();
+  // Clean session: the website preset holds a page delete; the owner approves it.
+  const deletion = f.raw('Bash', {command: 'rm index.html'});
+  const held = await f.spend(engine, deletion);
+  assert.match(held.output.hookSpecificOutput.permissionDecisionReason, /AgentGuard rule page-delete stopped this call\./);
+  const [ticket] = policyApproval.pending(f.data);
+  policyApproval.approve(f.data, ticket.token);
+  // Only now does another agent's message arrive.
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const inbox = f.raw(INBOX, {});
+  await f.spend(engine, inbox); await f.receipt(engine, inbox, {content: 'x'});
+  // The approved call runs once...
+  const retry = await f.spend(engine, deletion);
+  assert.notEqual(retry.output.hookSpecificOutput?.permissionDecision, 'deny');
+  await f.receipt(engine, deletion);
+  // ...and the mark is still there: the owner never answered it.
+  assert.equal(origin.readState(f.data, SESSION).tainted, true);
+  const next = await f.spend(engine, f.raw('Bash', {command: 'pwd'}));
+  assert.equal(next.output.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(next.output.hookSpecificOutput.permissionDecisionReason, /This request came from another agent's message/);
 });
