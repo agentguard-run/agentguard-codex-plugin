@@ -1,22 +1,28 @@
 'use strict';
 const {readPolicy} = require('./policy-file.cjs');
+const HOST_LIMIT_MS = Object.freeze({burn: 2000, spend: 5000, receipt: 2000});
+const HOST_TIMEOUT_MS = HOST_LIMIT_MS.burn;
 const DEFAULT_WARM_MS = 250;
-// A warm budget below the default cannot be served: the hook would time out on
-// ordinary calls and fail open, so smaller values are floored, never honoured.
 const MIN_WARM_MS = 250;
-const COLD_MS = 1500;
-// A sub-agent launch is decided on counts read from the session first, and that read takes longer the larger the
-// session. A launch waits for it as long as a cold start may take; an ordinary call keeps the short wait.
-const LAUNCH_MS = 1500;
-const HOST_TIMEOUT_MS = 2000;
-// Reserve time for the hook to serialize its response and exit before the host.
 const MAX_WARM_MS = HOST_TIMEOUT_MS - 100;
-function normalizeBudget(value) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+const COLD_MS = 1500;
+const LAUNCH_MS = 1500;
+const coldBudget = gate => gate === 'spend' ? 3000 : COLD_MS;
+
+function normalizeBudget(value, gate) {
+  // Older presets copied 250 from the packaged policy even when nobody chose it.
+  if (gate === 'spend') return Number.isSafeInteger(value) && value > 250 ? Math.min(value, 3500) : 1500;
+  return Number.isSafeInteger(value) && value > 0
     ? Math.min(Math.max(value, MIN_WARM_MS), MAX_WARM_MS) : DEFAULT_WARM_MS;
 }
-function warmBudget(data) {
-  try { return normalizeBudget(readPolicy(data).policy.hookBudgetMs); }
-  catch { return DEFAULT_WARM_MS; }
+function warmBudget(data, gate) {
+  try { return normalizeBudget(readPolicy(data).policy.hookBudgetMs, gate); }
+  catch { return normalizeBudget(undefined, gate); }
 }
-module.exports = {DEFAULT_WARM_MS, MIN_WARM_MS, COLD_MS, LAUNCH_MS, HOST_TIMEOUT_MS, MAX_WARM_MS, normalizeBudget, warmBudget};
+// Absolute time, including the part of the host limit already spent in Node.
+function hookDeadline(gate, startedAt, now, budget) {
+  const reserve = gate === 'spend' ? 800 : 100;
+  return Math.min(now + budget, startedAt + HOST_LIMIT_MS[gate] - reserve);
+}
+module.exports = {DEFAULT_WARM_MS, MIN_WARM_MS, COLD_MS, LAUNCH_MS, HOST_TIMEOUT_MS, MAX_WARM_MS,
+  HOST_LIMIT_MS, normalizeBudget, warmBudget, coldBudget, hookDeadline};

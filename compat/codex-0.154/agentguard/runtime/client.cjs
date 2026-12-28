@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const {warmBudget, COLD_MS, LAUNCH_MS} = require('./budget.cjs');
+const {warmBudget, coldBudget, LAUNCH_MS, hookDeadline} = require('./budget.cjs');
 const { locations, allow, metadata, identifier, spoolFailure, writeWorkerPid, hostContext, normalizeHookOutput, takeWorking, SPAWN } = require('./common.cjs');
 
 function ensurePrivateIpc(loc) {
@@ -14,7 +14,7 @@ function ensurePrivateIpc(loc) {
       (process.getuid && stat.uid !== process.getuid())) throw new Error('ipc_directory_not_private');
 }
 function readPrivate(file, maxBytes = 32768) {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size > maxBytes || (stat.mode & 0o077) !== 0 ||
@@ -22,12 +22,15 @@ function readPrivate(file, maxBytes = 32768) {
     return fs.readFileSync(fd, 'utf8');
   } finally { fs.closeSync(fd); }
 }
+function writePrivate(file, contents) {
+  const temporary = file + '.tmp-' + crypto.randomUUID();
+  try { fs.writeFileSync(temporary, contents, { flag: 'wx', mode: 0o600 }); fs.renameSync(temporary, file); }
+  finally { try { fs.unlinkSync(temporary); } catch {} }
+}
 function writeMessage(file, message) {
   const text = JSON.stringify(message);
   if (Buffer.byteLength(text) > 32768) throw new Error('ipc_message_too_large');
-  const temporary = file + '.tmp-' + crypto.randomUUID();
-  try { fs.writeFileSync(temporary, text, { flag: 'wx', mode: 0o600 }); fs.renameSync(temporary, file); }
-  finally { try { fs.unlinkSync(temporary); } catch {} }
+  writePrivate(file, text);
 }
 function workerReady(loc) {
   try {
@@ -46,18 +49,25 @@ async function request(message, options = {}) {
     const working = takeWorking(message.meta);
     if (Object.keys(working).length) message.working = working;
   }
+  const gate = message.meta?.gate;
   const warm = workerReady(loc);
   if (options.startWorker === false && !warm) return {};
+  const budget = options.timeoutMs ?? (warm ? warmBudget(loc.data, gate) : coldBudget(gate));
+  const now = Date.now();
+  const expires = options.hookStart === undefined ? now + budget : hookDeadline(gate, options.hookStart, now, budget);
+  if (expires <= now) throw new Error('worker_timeout');
   // The person asked, from the pane, for this version's worker to take over from an older one.
   if (options.startWorker !== false && !options.noSwitch) { try { require('./worker-switch.cjs').maybeStart(loc, message); } catch { /* The call goes on as usual. */ } }
   ensurePrivateIpc(loc);
   const id = `${Date.now().toString().padStart(16, '0')}-${process.hrtime.bigint()}-${crypto.randomUUID()}`;
   const input = path.join(loc.ipc, id + '.request');
   const output = path.join(loc.ipc, id + '.response');
-  writeMessage(input, message);
+  if (Date.now() >= expires) throw new Error('worker_timeout');
+  // Send exactly the cutoff the timer uses, outside the signed metadata.
+  writeMessage(input, gate === 'spend' ? {...message, deadlineMs: expires} : message);
   return new Promise((resolve, reject) => {
     let finished = false, started = false, poll;
-    const deadline = setTimeout(() => done(new Error('worker_timeout')), options.timeoutMs ?? (warm ? warmBudget(loc.data) : COLD_MS));
+    const deadline = setTimeout(() => done(new Error('worker_timeout')), Math.max(0, expires - Date.now()));
     function done(error, value) {
       if (finished) return; finished = true; clearTimeout(deadline); clearTimeout(poll);
       try { fs.unlinkSync(input); } catch {}
@@ -89,12 +99,13 @@ async function request(message, options = {}) {
         const child = spawn(process.execPath, [path.join(__dirname, 'daemon.cjs')], { detached: true, stdio: 'ignore', env: process.env });
         if (child.pid) writeWorkerPid(loc.lock, child.pid);
         child.on('error', () => done(new Error('worker_start'))); child.unref();
-      } catch (error) { if (error.code !== 'EEXIST') done(new Error('worker_start')); }
+      } catch (error) { if (error.code !== 'EEXIST') done(error.message === 'ipc_file_not_private' ? error : new Error('worker_start')); }
     }
     function receive() {
       if (finished) return;
+      if (Date.now() >= expires) return done(new Error('worker_timeout'));
       try { const result = JSON.parse(readPrivate(output)); if (result.transportError) throw new Error('worker_response'); done(null, result); return; }
-      catch (error) { if (error.code !== 'ENOENT') { done(new Error('worker_response')); return; } }
+      catch (error) { if (error.code !== 'ENOENT') { done(error.message === 'ipc_file_not_private' ? error : new Error('worker_response')); return; } }
       if (!warm) startWorker();
       poll = setTimeout(receive, 1);
     }
@@ -102,46 +113,61 @@ async function request(message, options = {}) {
   });
 }
 function hookOutput(output, options = {}) { return normalizeHookOutput(output, options); }
-// How long this call's hook waits for a running worker: longer for a launch (both gates, which the worker
-// answers one after the other), the policy's own wait for anything else.
+// Burn needs time to count a launch. Spend already has its own longer defaults.
 function launchWait(meta, data) {
+  if (meta.gate === 'spend') return {};
   let launch = false;
   try { launch = SPAWN.has(meta.toolName); } catch { launch = false; }
   return launch ? {timeoutMs: Math.max(LAUNCH_MS, warmBudget(locations(data).data))} : {};
 }
 
 async function run(gate, options = {}) {
+  const hookStart = Date.now() - Math.ceil(process.uptime() * 1000);
   const text = fs.readFileSync(0, 'utf8');
   // Benchmark mode handles the call only with the operator's signed consent for
   // this run; otherwise the normal gate below enforces.
   if (process.env.AGENTGUARD_BENCHMARK === '1' && await require('./benchmark.cjs').run(gate, text)) return;
+  let scanned = false, result;
   let meta = { schema: 'agentguard.codex.v1', host: hostContext().host, requestId: crypto.randomUUID(), gate, toolName: 'unknown', sessionId: 'unknown', toolUseId: require('node:crypto').randomUUID(), startedAt: new Date().toISOString() };
   try {
     const raw = JSON.parse(text);
     meta = metadata(raw, gate);
+    scanned = true;
     // The host's permission mode (default, acceptEdits, auto, plan, dontAsk,
     // bypassPermissions) decides whether a Burn STOP can wait for the person.
     // It is a host setting, not tool input: only this bounded identifier crosses
     // the IPC boundary, never the input or its text.
     if (gate === 'burn') { const mode = identifier(raw.permission_mode, null); if (mode) meta.permissionMode = mode; }
-    const result = await request({ meta, ...(gate === 'burn' && typeof raw.cwd === 'string' ? {workingDirectory: raw.cwd} : {}), ...(gate === 'burn' && typeof raw.transcript_path === 'string' ? { transcriptPath: raw.transcript_path } : {}) }, launchWait(meta));
-    if (result.warning) process.stderr.write('agentguard: internal error; allowed tool call; fail-open event recorded.'
+    result = await request({ meta, ...(gate === 'burn' && typeof raw.cwd === 'string' ? {workingDirectory: raw.cwd} : {}), ...(gate === 'burn' && typeof raw.transcript_path === 'string' ? { transcriptPath: raw.transcript_path } : {}) }, {hookStart, ...launchWait(meta)});
+    if (result.warning) process.stderr.write((result.output?.hookSpecificOutput?.permissionDecision === 'deny'
+      ? 'AgentGuard refused the tool call and recorded the error.' : 'agentguard: internal error; allowed tool call; fail-open event recorded.')
       + (result.healthWarning ? ' ' + result.healthWarning.replace(/^agentguard: /, '') : '') + '\n');
     else if (result.healthWarning) process.stderr.write(result.healthWarning + '\n');
     const output = require('./page-guard.cjs').decorate(require('./launch-policy.cjs').applyModel(result.output ?? (gate === 'receipt' ? {} : allow()), result.modelPatch, raw, hostContext().host), meta);
     process.stdout.write(JSON.stringify(hookOutput(output, options)) + '\n');
   } catch (error) {
-    const cause = ['worker_timeout', 'worker_start', 'worker_response', 'ipc_directory_not_private', 'ipc_file_not_private'].includes(error?.message) ? error.message : 'hook_internal_error';
-    spoolFailure(meta, cause);
-    process.stderr.write('agentguard: internal error; allowed tool call; audit recovery queued when storage is writable.\n');
-    const output = gate === 'receipt' ? {} : allow();
-    if (gate !== 'receipt') {
-      try {
+    // The worker's own refusal, or its question to the person, outlives a later error in this hook.
+    if (['deny', 'ask'].includes(result?.output?.hookSpecificOutput?.permissionDecision)) {
+      process.stdout.write(JSON.stringify(result.output) + '\n');
+      return;
+    }
+    let cause = ['worker_timeout', 'worker_start', 'worker_response', 'ipc_directory_not_private', 'ipc_file_not_private'].includes(error?.message) ? error.message : 'hook_internal_error';
+    let output = gate === 'receipt' ? {} : allow(), hookReason, answered;
+    try {
+      if (gate === 'spend' && scanned) {
+        const fallback = require('./local-decision.cjs').spendFallback(meta);
+        ({output, hookReason} = fallback);
+        answered = fallback;
+        cause = fallback.cause ?? cause;
+      } else if (gate === 'burn') {
         const guard = require('./guard-pack.cjs').guardResult(meta.guardRuleIds ?? [], {}, 'shadow');
         if (guard.warning) output.systemMessage = guard.message;
-      } catch { /* Only validated built-in IDs can become a warning. */ }
-    }
+      }
+    } catch { cause = 'hook_internal_error'; }
+    spoolFailure(meta, cause, hookReason, answered);
+    process.stderr.write(hookReason ? 'AgentGuard refused the tool call. The worker did not answer.\n'
+      : 'agentguard: internal error; allowed tool call; audit recovery queued when storage is writable.\n');
     process.stdout.write(JSON.stringify(hookOutput(output, options)) + '\n');
   }
 }
-module.exports = { request, run, hookOutput, ensurePrivateIpc, readPrivate, writeMessage, workerReady, launchWait };
+module.exports = { request, run, hookOutput, ensurePrivateIpc, readPrivate, writePrivate, writeMessage, workerReady, launchWait };

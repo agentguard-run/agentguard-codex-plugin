@@ -108,6 +108,12 @@ async function main() {
         try { message = JSON.parse(readPrivate(input)); }
         catch { try { fs.unlinkSync(input); } catch {} continue; }
         try { fs.unlinkSync(input); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+        // Claim first. Keep session evidence in order, even when the hook
+        // has already answered. Skip the decision and all approval handling.
+        if (message?.meta?.gate === 'spend' && Number.isFinite(message.deadlineMs) && message.deadlineMs <= Date.now()) {
+          try { await engine.applyExpiredSpendEvidence(message); } catch { /* Keep draining requests. */ }
+          continue;
+        }
         touch();
         if (message.control === 'stop') return stop(output);
         if (message.control === 'policy-push') {

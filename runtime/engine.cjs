@@ -10,11 +10,13 @@ const sdk = require('./dependencies.cjs').loadDependency('@agentguard-run/spend'
 const burn = require('./dependencies.cjs').loadDependency('@agentguard-run/burn');
 const { OwnedLogStore } = require('./owned-log.cjs');
 const {readSessionLicense} = require('./license.cjs');
-const {guardResult} = require('./guard-pack.cjs');
+const {guardResult, RULES} = require('./guard-pack.cjs');
+const {localDecision, failureGuard, overrideRefusal, guardReasons, scanReasons, builtInExplanation} = require('./local-decision.cjs');
+const {policyState, policyMode} = require('./policy-state.cjs');
 const {notifyStop} = require('./notify-stop.cjs');
-const { locations, allow, deny, stopDeny, SPAWN, hostContext, runBurnHook, matchingExternalBurn, outcomeFlow, minimumCapability, identifier, OWNER_FALLBACK, ownerCommandPrefix, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors } = require('./common.cjs');
+const { locations, allow, deny, stopDeny, SPAWN, hostContext, runBurnHook, matchingExternalBurn, outcomeFlow, identifier, OWNER_FALLBACK, ownerCommandPrefix, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors } = require('./common.cjs');
 // Reading a session for Burn (its tokens, its sub-agents, Burn's pace notes) costs time in proportion to the
-// session. A hook waits a quarter of a second for the worker. A session whose reading takes longer than
+// session. Burn normally waits 250 ms for a running worker. A session whose reading takes longer than
 // SLOW_READ_MS, or one this worker has not read yet whose transcripts are larger than SLOW_SESSION_BYTES, is read
 // after an ordinary call is answered, and no sooner after its last read than READ_GAP_FACTOR times what that
 // read took, so reading takes at most a few percent of the worker's time. A launch is still read before its
@@ -34,28 +36,75 @@ const modelSwitch = require('./model-switch.cjs');
 // Facts a hook computes for one decision that are never signed into a row:
 // action category names and untrusted-origin evidence (booleans, times and keyed digests).
 const TRANSIENT = require('./common.cjs').WORKING_FIELDS;
-const withoutTransient = meta => { const copy = {...meta}; for (const key of TRANSIENT) delete copy[key]; return copy; };
-const tiers = ['read_only', 'data_write', 'payment_initiate', 'payment_execute'];
+function requestParts(message) {
+  const meta = {host: hostContext().host, ...message.meta};
+  // New hooks send working fields beside meta. Older hooks included them in
+  // meta. Either way they leave meta before anything is signed.
+  const beside = message.working && typeof message.working === 'object' && !Array.isArray(message.working) ? message.working : {};
+  const carried = Object.fromEntries(TRANSIENT.map(key => [key, Object.hasOwn(beside, key) ? beside[key] : meta[key]]));
+  const transient = {categories: carried.actionCategories, evidence: origin.cleanEvidence(carried.originEvidence), model: carried.observedModel};
+  for (const key of TRANSIENT) delete meta[key];
+  return {meta, transient};
+}
+function withoutTransient(meta) {
+  const copy = {...meta};
+  for (const key of TRANSIENT) delete copy[key];
+  delete copy.hookOutcome;
+  delete copy.hookReason;
+  delete copy.hookMode;
+  delete copy.hookRules;
+  return copy;
+}
+
+// Only the evidence the hook saved can support its refusal. Do not apply a
+// later policy or look for an approval while recovering a past decision.
+function validDenial(row) {
+  const reason = row.hookReason;
+  if (row.gate !== 'spend' || typeof reason !== 'string' || reason.length > 'approval_unchecked:'.length + 128) return false;
+  if (!identifier(row.sessionId, null) || !identifier(row.toolUseId, null)) return false;
+  if (!identifier(row.toolName, null) || SPAWN.has(row.toolName)) return false;
+  if (['tool_not_allowlisted', 'tool_denied', 'ethical_wall', 'capability_tier_exceeded'].includes(reason)) return true;
+  const hasGuard = id => Array.isArray(row.guardRuleIds) && row.guardRuleIds.includes(id);
+  if (reason === 'guard_pack') return RULES.some(rule => hasGuard(rule.id));
+  if (reason === 'burn_override:command' || reason === 'burn_override:file') return row.burnOverride === reason.slice('burn_override:'.length);
+  if (reason === 'built_in:plugin_state' || reason === 'built_in:policy_cli') return row.builtInStop === reason.slice('built_in:'.length);
+  const match = /^(command_rule|approval_unchecked):([A-Za-z0-9_./:@-]{1,128})$/.exec(reason);
+  if (!match) return false;
+  return (match[1] === 'approval_unchecked' && match[2] === 'GP020' && hasGuard('GP020')) ||
+    (Array.isArray(row.commandRuleIds) && row.commandRuleIds.includes(match[2]));
+}
+
+// Errors the ledger itself raised (a full disk, a closed or changed log), as opposed to a row that cannot be recorded.
+const ledgerErrors = new WeakSet();
+function rejectLine(spool, line) {
+  // A private, bounded tail beside the queue. A full disk must not stall replay.
+  const file = spool + '.rejected', limit = 65536;
+  try {
+    const {readPrivate, writePrivate} = require('./client.cjs');
+    let previous = '';
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile() && !(stat.mode & 0o077) && (!process.getuid || stat.uid === process.getuid())) previous = readPrivate(file, limit);
+      // A file cannot replace a directory by rename. Preserve it without opening it.
+      if (stat.isDirectory()) fs.renameSync(file, file + '.saved-' + crypto.randomUUID());
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.message !== 'ipc_file_not_private') return;
+    }
+    const bytes = Buffer.from(previous + line + '\n');
+    writePrivate(file, bytes.subarray(-limit));
+  } catch { /* Continue with the next row. */ }
+}
 const durations = { per_minute: 60000, per_hour: 3600000, per_day: 86400000, per_month: 2592000000 };
 const startWindow = (window, now = Date.now()) => Math.floor(now / durations[window]) * durations[window];
 const offline = async () => { throw new Error('offline_license_refresh_required'); };
 const basePolicy = { id: 'agentguard-codex', name: 'AgentGuard tool policy', scope: { tenantId: 'local' }, version: 1, mode: 'enforce', caps: [] };
 const callKey = meta => JSON.stringify([meta.sessionId, meta.toolUseId]);
 const governs = meta => meta.gate === 'spend' ? !SPAWN.has(meta.toolName) : meta.gate === 'burn' && SPAWN.has(meta.toolName);
-const matches = (patterns, name) => (patterns ?? []).some(pattern => new RegExp(pattern, 'i').test(name));
 const CHARGE_FOLD = 2048;
-const BUILT_IN = {plugin_state: 'AgentGuard protects its own policy, approval and worker files.', policy_cli: 'Policy changes and approvals belong to the operator, in the operator\'s own terminal.'};
 function askRuleLead(ruleId) {
   return ruleId === 'network' ? 'AgentGuard network (shell and connector calls) requires your approval.' : `AgentGuard ${ruleId} requires your approval.`;
 }
 const burnHome = () => process.env.AGENTGUARD_HOME || path.join(os.homedir(), '.agentguard');
-// What the agent is told when it tries to lift a Burn STOP itself. Claude Code
-// gets Burn's own words (a command typed with ! runs in the person's shell and
-// never reaches a hook); Codex has no such prefix, so the person uses a terminal.
-function overrideRefusal(host) {
-  return host === 'claude-code' ? burn.AGENT_OVERRIDE_REASON
-    : `AgentGuard: overrides come from the person, not the agent. Ask them to run it themselves in a terminal:\n${burn.OVERRIDE_COMMAND}`;
-}
 // Burn has no policy override parameter. Its gateway and hook helpers read the
 // loadPolicy export of Burn's policy module (policy.js in 0.3.x) at call time,
 // so the engine adapts that one writable export for the length of a call.
@@ -250,6 +299,14 @@ class Engine {
       return step;
     } catch { return null; }
   }
+  // The hook has answered this call. Only the evidence about the session
+  // still matters for later calls.
+  async applyExpiredSpendEvidence(message) {
+    const {meta, transient} = requestParts(message);
+    if (!transient.evidence) return;
+    const {config} = this.context(meta);
+    await this.applyEvidence(meta, transient.evidence, config);
+  }
   // After a tool returns: an inbound messaging tool or a file another agent
   // sent marks the session when the call ran; a marker in its result marks it
   // either way. Never throws.
@@ -343,10 +400,7 @@ class Engine {
         for (const window of decision.action === 'block' ? [] : meta.chargedWindows ?? []) {
           if (window.windowStart === startWindow(window.window)) await this.spendStore.incrementWindowSpend(window.scopeKey, window.window, meta.chargedCents ?? 0);
         }
-      } else if (meta.event === 'fail_open') {
-        this.failures.add(`${meta.gate}:${callKey(meta)}`);
-        if (governs(meta)) { this.pending.set(callKey(meta), decision); this.completed.set(`${meta.gate}:${callKey(meta)}`, decision); }
-      }
+      } else if (meta.event === 'fail_open' || meta.event === 'fail_closed') this.rememberRecovered(decision);
       else if (meta.event === 'outcome') this.pending.delete(callKey(meta));
     }
     if (integrity) {
@@ -390,7 +444,7 @@ class Engine {
   context(meta) {
     this.orgPolicyDigests.set(meta.sessionId, null);
     const failures = this.sessionFailures.get(meta.sessionId);
-    const state = require('./policy-state.cjs').policyState(this.loc.data, meta.sessionId, {licenseReader: this.licenseReader});
+    const state = policyState(this.loc.data, meta.sessionId, {licenseReader: this.licenseReader});
     let {config: selected, license} = state;
     const org = state.orgPolicy ? {envelope: state.orgPolicy} : null;
     // A Guard Pack scan the hook could not finish keeps enforce mode: raw-text
@@ -410,7 +464,7 @@ class Engine {
     }
     if (failure) license = {...license, mode: 'shadow', reason: license.reason === 'seat_revoked' ? 'seat_revoked' : failure,
       ...((failure === 'seat_revoked' || license.reason === 'seat_revoked') ? {seatRevoked: true} : {})};
-    const mode = (license.paid || license.mode === 'enforce') && license.mode !== 'shadow' ? (this.policyValue.mode ?? 'enforce') : 'shadow';
+    const mode = policyMode(this.policyValue, license);
     return {config: this.policyValue, license, orgPolicy: org?.envelope ?? null, mode};
   }
   licenseMetadata(decision, license, mode) {
@@ -474,8 +528,11 @@ class Engine {
     return run;
   }
   async appendNow(decision) {
-    const entry = await sdk.signDecision({ sequence: this.sequence, decision, previousHash: this.previousHash, privateKey: this.privateKey, publicKey: this.publicKey });
-    await this.logStore.append(entry); this.sequence++; this.previousHash = entry.entryHash;
+    // Sign exactly what the file will hold: JSON drops a missing value, and a signature over one would make
+    // the whole ledger unreadable at the next start.
+    const entry = await sdk.signDecision({ sequence: this.sequence, decision: JSON.parse(JSON.stringify(decision)), previousHash: this.previousHash, privateKey: this.privateKey, publicKey: this.publicKey });
+    try { await this.logStore.append(entry); } catch (error) { if (error && typeof error === 'object') ledgerErrors.add(error); throw error; }
+    this.sequence++; this.previousHash = entry.entryHash;
     // A cross anchor is a control row about other chains, never a decision.
     if (this.v1Journal && decision.plugin?.event !== crossAnchor.EVENT) {
       // Another agent's message entered the session: the open format's own kind,
@@ -774,7 +831,7 @@ class Engine {
     // a definite STOP match still stops, everything else is allowed with the
     // failure recorded. Unknown branch evidence softens only the history rules.
     let guard;
-    try { guard = guardResult(meta.guardRuleIds ?? [], {}, meta.gate === 'receipt' ? 'shadow' : 'enforce', meta.guardScanReason === 'guard_branch_unknown' ? ['GP003', 'GP004'] : []); } catch { guard = {matches: [], warning: false, stop: false}; }
+    try { guard = failureGuard(meta); } catch { guard = {matches: [], warning: false, stop: false}; }
     const output = meta.gate === 'receipt' ? {} : guard.stop ? deny(guard.message) : {...allow(), ...(guard.warning ? {systemMessage: guard.message} : {})};
     if (this.failures.has(key)) return { output, warning: true, cause: reasonCode };
     const decision = this.basic(meta, guard.stop ? 'block' : 'allow', reasonCode);
@@ -785,18 +842,71 @@ class Engine {
     this.failureLicense(decision, meta);
     await this.append(decision);
     this.failures.add(key);
-    if (governs(meta)) { this.pending.set(callKey(meta), decision); this.completed.set(key, decision); }
+    if (governs(meta) && (reasonCode !== 'deferred_fail_open' || !this.completed.has(key))) {
+      this.pending.set(callKey(meta), decision);
+      this.completed.set(key, decision);
+    }
     return { output, warning: true, cause: reasonCode };
   }
+  // A recovered allow can supply a missing decision for a receipt. A worker
+  // decision already on record keeps its place, including after a restart.
+  rememberRecovered(decision) {
+    const meta = decision.plugin, call = callKey(meta), key = `${meta.gate}:${call}`;
+    this.failures.add(key);
+    if (meta.event === 'fail_open' && !this.completed.has(key) && governs(meta)) {
+      this.pending.set(call, decision);
+      this.completed.set(key, decision);
+    }
+  }
+  async replayLine(line) {
+    const row = JSON.parse(line);
+    if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('spool_row_invalid');
+    const meta = withoutTransient(row);
+    // A hook always writes these. A row without them names no call and is set aside.
+    if (!['spend', 'burn', 'receipt'].includes(meta.gate) || [meta.sessionId, meta.toolUseId, meta.toolName].some(value => !identifier(value, null))) throw new Error('spool_row_invalid');
+    if (!Object.hasOwn(row, 'hookOutcome')) {
+      await this.failure(meta, 'deferred_fail_open');
+      return;
+    }
+    const denied = row.hookOutcome === 'deny' && validDenial(row);
+    const mismatch = !denied && (row.hookOutcome !== 'allow' || Object.hasOwn(row, 'hookReason'));
+    if (this.failures.has(`${meta.gate}:${callKey(meta)}`)) return;
+    const decision = this.basic(meta, denied ? 'block' : 'allow', denied ? 'deferred_fail_closed' : 'deferred_fail_open');
+    decision.plugin.event = denied ? 'fail_closed' : 'fail_open';
+    // The mode the hook answered in. Only enforce refuses; a row that does not say gets the current mode.
+    if (!denied) {
+      try { decision.enforcementMode = ['enforce', 'shadow'].includes(row.hookMode) ? row.hookMode : this.context(meta).mode; }
+      catch { decision.enforcementMode = 'shadow'; }
+    }
+    if (denied) decision.reasons.push(row.hookReason);
+    if (mismatch) decision.reasons.push('hook_outcome_mismatch');
+    // List the scan matches as the hook's policy had them. Only the hook chose the outcome.
+    const guard = guardResult(meta.guardRuleIds ?? [], {rules: row.hookRules ?? {}}, denied ? 'enforce' : 'shadow', meta.guardScanReason === 'guard_branch_unknown' ? ['GP003', 'GP004'] : []);
+    if (guard.matches.length) { decision.plugin.guardPack = guard.matches; decision.plugin.guardPackMessage = guard.message; }
+    await this.append(decision);
+    this.rememberRecovered(decision);
+  }
   async drainSpool() {
-    const batch = this.loc.spool + '.recovering';
+    for (const file of [this.loc.spool, this.loc.outcomes]) await this.drainQueue(file);
+  }
+  async drainQueue(file) {
+    const batch = file + '.recovering';
     // Recover an interrupted batch before handing off a fresh one. Rename BEFORE
     // reading so a concurrent client's append cannot be discarded unseen.
     if (!fs.existsSync(batch)) {
-      try { fs.renameSync(this.loc.spool, batch); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+      try { fs.renameSync(file, batch); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
     }
     const text = fs.readFileSync(batch, 'utf8');
-    for (const line of text.split('\n').filter(Boolean)) await this.failure(withoutTransient(JSON.parse(line)), 'deferred_fail_open');
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      try { await this.replayLine(line); }
+      catch (error) {
+        // Nothing is wrong with the row when the ledger cannot be written: the whole batch stays for the
+        // next drain, which skips the rows already recorded.
+        if (ledgerErrors.has(error)) throw error;
+        rejectLine(file, line);
+      }
+    }
     fs.unlinkSync(batch);
   }
   // Requests being answered, so a cross anchor waits for a quiet moment.
@@ -808,13 +918,7 @@ class Engine {
   async handleRequest(message) {
     // When the last call arrived: a session is read in a quiet moment (readAt).
     this.lastRequestAt = Date.now();
-    const meta = {host: hostContext().host, ...message.meta};
-    // The hook's working fields arrive beside `meta` (0.7.3 on) or, from a 0.6.0
-    // to 0.7.2 hook, inside it. Either way they leave `meta` before anything is signed.
-    const beside = message.working && typeof message.working === 'object' && !Array.isArray(message.working) ? message.working : {};
-    const carried = Object.fromEntries(TRANSIENT.map(key => [key, Object.hasOwn(beside, key) ? beside[key] : meta[key]]));
-    const transient = {categories: carried.actionCategories, evidence: origin.cleanEvidence(carried.originEvidence), model: carried.observedModel};
-    for (const key of TRANSIENT) delete meta[key];
+    const {meta, transient} = requestParts(message);
     // A prompt only marks or clears the session; it never writes a failure row.
     if (meta.gate === 'prompt') return this.prompt(meta, transient.evidence);
     try {
@@ -1051,51 +1155,15 @@ class Engine {
     try { await this.append(row); } catch { this.keepAside(row); }
     return true;
   }
-  // The Burn gate enforces when this plugin enforces and Burn's policy is in
-  // enforce mode. With no policy file yet, the first gated spawn writes one in
-  // enforce mode, so the gate is already enforcing.
-  burnEnforcing(mode) {
-    if (mode !== 'enforce') return false;
-    const home = burnHome();
-    if (!fs.existsSync(path.join(home, 'burn-policy.json'))) return true;
-    return burn.loadPolicy(home, {notice: false}).mode === 'enforce';
-  }
   async spend(meta, transient = {}) {
     const {config, license, mode} = this.context(meta), session = config.sessions?.[meta.sessionId] ?? {};
     // What the hook saw of other agents' messages, before this call is decided.
     await this.applyEvidence(meta, transient.evidence, config);
-    require('./page-guard.cjs').validate(meta.pageGuard, config.guardPack);
-    const guard = guardResult(meta.guardRuleIds ?? [], config.guardPack, mode, meta.guardScanReason === 'guard_branch_unknown' ? ['GP003', 'GP004'] : []);
-    if (meta.builtInStop !== undefined && !Object.hasOwn(BUILT_IN, meta.builtInStop)) throw new Error('built_in_stop_invalid');
-    if (meta.burnOverride !== undefined && !['command', 'file'].includes(meta.burnOverride)) throw new Error('burn_override_invalid');
-    // The agent cannot lift a Burn STOP itself while the Burn gate enforces:
-    // running resume, shadow or calibrate, or writing Burn's override or policy
-    // file, is refused and the agent is told to ask the person.
-    const overrideAttempt = meta.burnOverride !== undefined && this.burnEnforcing(mode) ? `burn_override:${meta.burnOverride}` : undefined;
-    const match = /^mcp__(.+?)__(.+)$/.exec(meta.toolName);
-    const provider = match?.[1] ?? meta.host ?? hostContext().host, model = match?.[2] ?? meta.toolName;
+    const local = localDecision({...meta, host: meta.host ?? hostContext().host}, {config, mode});
+    const {guard, command, askRule, overrideAttempt, provider, model, capability, unitCostCents, requiredCapability} = local;
+    let {reason} = local;
     const actor = { tenantId: config.tenantId ?? 'local', sessionId: meta.sessionId, agentId: meta.agentId ?? session.agentId ?? meta.sessionId,
       ...((session.matterId ?? config.defaultMatterId) ? { taskId: session.matterId ?? config.defaultMatterId } : {}), provider };
-    let capability = minimumCapability(meta.toolName);
-    const payment = new RegExp(config.paymentPattern ?? require('./policy-schema.cjs').DEFAULT_PAYMENT_PATTERN, 'i').test(`${provider} ${model}`);
-    if (payment) capability = 'payment_initiate';
-    const minimumClassification = capability;
-    let unitCostCents = 0, requiredCapability;
-    for (const rule of config.toolRules ?? []) if (new RegExp(rule.pattern, 'i').test(meta.toolName)) {
-      capability = rule.capability ?? capability; unitCostCents = rule.unitCostCents ?? unitCostCents;
-      requiredCapability = rule.requiredCapability ?? requiredCapability;
-    }
-    if (tiers.indexOf(capability) < tiers.indexOf(minimumClassification)) capability = minimumClassification;
-    const command = require('./command-policy.cjs').commandResult(config, meta);
-    // The built-in stop is not a configurable rule: no layer can turn it off.
-    let reason = guard.stop ? guard.message : overrideAttempt ?? (meta.builtInStop ? `built_in:${meta.builtInStop}` : command?.action === 'block' ? `command_rule:${command.id}` : undefined);
-    for (const scope of [config, session]) {
-      const allowlists = scope.allowedToolGroups ?? (scope.allowedTools === undefined ? [] : [scope.allowedTools]);
-      if (allowlists.some(patterns => !matches(patterns, meta.toolName))) reason = 'tool_not_allowlisted';
-      if (matches(scope.deniedTools, meta.toolName)) reason = 'tool_denied';
-      if (matches(scope.ethicalWall, meta.toolName)) reason = 'ethical_wall';
-      if (scope.maxCapability && tiers.indexOf(capability) > tiers.indexOf(scope.maxCapability)) reason = 'capability_tier_exceeded';
-    }
     // A request from another agent's message, in a configured category: held
     // for the owner (ask) or refused (block), decided before caps.
     let untrusted = this.originCheck(meta, config, {categories: transient.categories, capability});
@@ -1127,7 +1195,6 @@ class Engine {
       if (approvedOnce) reason = undefined;
       else { require('./policy-approval.cjs').requestApproval(this.loc.data, meta, config, Date.now(), command.id); commandHeld = true; }
     }
-    const askRule = guard.ask ? 'GP020' : command?.action === 'ask' ? command.id : null;
     const originAsk = untrusted?.action === 'ask', sendAsk = sendHold && reason !== origin.REASON;
     const originAskMessage = originAsk ? this.originAskReason(meta.sessionId) : null;
     const approvalRule = askRule ?? (originAsk ? origin.REASON : sendAsk ? origin.SEND_REASON : null);
@@ -1192,20 +1259,16 @@ class Engine {
       ...(approvedByOwner ? {approved_by: 'owner'} : {}) };
     if (untrusted && reason !== origin.REASON) decision.reasons.push(origin.REASON);
     if (sendHold && reason !== origin.REASON) decision.reasons.push(origin.SEND_REASON);
-    if (guard.matches.length) { decision.plugin.guardPack = guard.matches; decision.plugin.guardPackMessage = guard.message; decision.reasons.push(...guard.matches.filter(item => item.action !== 'off').map(item => `guard_pack:${item.id}:${item.action}`)); }
+    if (guard.matches.length) { decision.plugin.guardPack = guard.matches; decision.plugin.guardPackMessage = guard.message; decision.reasons.push(...guardReasons(guard)); }
     if (sessionCap) decision.reasons.push('cap:per_session');
     if (team.block && reason !== 'team_cap_reached') decision.reasons.push('team_cap_reached');
     if (team.block) decision.plugin.teamCap = {kind: team.kind, windowResetsAt: team.windowResetsAt};
     if (team.failOpen.length) decision.reasons.push('team_caps_unavailable');
-    if (meta.guardScanReason) decision.reasons.push(`guard_scan:${meta.guardScanReason}`);
-    if (meta.commandScanIncomplete) decision.reasons.push('scan_incomplete');
-    if (meta.pageGuard?.errors) decision.reasons.push('page_guard:fail_open');
-    if (meta.pageGuard?.skippedFiles) decision.reasons.push('page_guard:over_size_limit');
+    decision.reasons.push(...scanReasons(meta));
     if (commandHeld) decision.plugin.approvalNeeded = true;
     if (approvalOutput && decision.action !== 'block') decision.plugin.approvalRuleId = approvalRule;
     this.licenseMetadata(decision, license, mode);
-    const explanation = meta.builtInStop && reason === `built_in:${meta.builtInStop}` ? ` ${BUILT_IN[meta.builtInStop]}`
-      : reason === 'team_cap_reached' ? ` ${this.teamCapText(team)}` : '';
+    const explanation = reason === 'team_cap_reached' ? ` ${this.teamCapText(team)}` : builtInExplanation(meta, reason);
     // An override attempt is answered in Burn's words, which tell the agent to ask the person.
     const refusedOverride = overrideAttempt !== undefined && reason === overrideAttempt;
     const refusal = () => refusedOverride ? stopDeny(overrideRefusal(meta.host))

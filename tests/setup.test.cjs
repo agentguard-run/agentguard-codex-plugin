@@ -606,7 +606,7 @@ test('after cleanup the hooks still load their dependencies', t => {
   assert.equal(receipt.status, 0, receipt.stderr);
   assert.equal(receipt.stderr, '');
 
-  assert.equal(fs.existsSync(path.join(dataRoot, 'fail-open-pending.ndjson')), false);
+  for (const name of ['fail-open-pending.ndjson', 'hook-outcomes-pending.ndjson']) assert.equal(fs.existsSync(path.join(dataRoot, name)), false);
   const rows = fs.readFileSync(path.join(dataRoot, 'ledger', 'decisions.ndjson'), 'utf8')
     .trim().split('\n').map(line => JSON.parse(line));
   assert.equal(rows.length, 3);

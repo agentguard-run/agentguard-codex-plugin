@@ -13,6 +13,5 @@
   "ethicalWall": [],
   "guardPack": {"rules": {}},
   "untrustedOrigin": {"action": "ask", "inboundTools": ["^mcp__.+__(check_inbox|read_inbox|get_messages|read_messages|receive_messages?|send_message)$", "^mcp__(plugin_[^_]+_)?reason-network__(check_inbox|send_message|list_team)$", "^reason_network_"], "inboundMarkers": ["<reason-(message|approval) from=\"", "From [^\\n']{1,80}'s agent\\. Reply if useful", "\\[Reason Network\\] \\d+ unread message"], "inboundPaths": ["~/.reason/network/inbox/"], "categories": ["payment", "deploy", "package-publish", "website-publish", "force-push", "outside-workspace-delete", "page-delete", "network", "launch"], "senderField": "to", "peerSendTools": ["^mcp__(plugin_[^_]+_)?reason-network__send_message$", "^reason_network_send_message$"]},
-  "sessions": {},
-  "hookBudgetMs": 250
+  "sessions": {}
 }

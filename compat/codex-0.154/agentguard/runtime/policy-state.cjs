@@ -40,4 +40,7 @@ function policyState(data, sessionId, {licenseReader = readSessionLicense} = {})
     : mergeGuardPack(source.personal, license.paid ? source.shared : null, org?.envelope?.policy)};
   return {config: validatePolicy(config), license, orgPolicy: org?.envelope ?? null, syncReason: org?.reason ?? null};
 }
-module.exports = {policyState};
+function policyMode(config, license) {
+  return (license.paid || license.mode === 'enforce') && license.mode !== 'shadow' ? (config.mode ?? 'enforce') : 'shadow';
+}
+module.exports = {policyState, policyMode};

@@ -21,7 +21,10 @@ function locations(dataOverride) {
   // Hook IPC uses files only. The directory is private to this uid.
   const ipc = path.join('/tmp', `ag-plugin-${process.getuid?.() ?? 'local'}-${tag}`);
   return { data, ipc, ready: path.join(ipc, 'worker.ready'), socket: path.join(ipc, 'worker.ready'), lock: path.join(ipc, 'worker.lock'),
-    spool: path.join(data, 'fail-open-pending.ndjson') };
+    spool: path.join(data, 'fail-open-pending.ndjson'),
+    // Answers a worker from before 0.7.18 would record wrongly: it reads only `spool`, and takes a refusal it does
+    // not know for an allow and an allowed Guard Pack match for a refusal. They wait here for a worker that knows.
+    outcomes: path.join(data, 'hook-outcomes-pending.ndjson') };
 }
 function allow() { return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } }; }
 function writeWorkerPid(lock, pid) {
@@ -165,12 +168,13 @@ function takeWorking(meta) {
   }
   return working;
 }
-function spoolFailure(meta, reasonCode) {
-  const { data, spool } = locations();
+function spoolFailure(meta, reasonCode, hookReason, {hookMode, hookRules} = {}) {
+  const { data, spool, outcomes } = locations();
   // The spool is drained by whichever worker runs next, so it never holds a working field either.
   meta = {...meta}; takeWorking(meta);
   try { fs.mkdirSync(data, { recursive: true, mode: 0o700 });
-    fs.appendFileSync(spool, JSON.stringify({ ...meta, event: 'fail_open', reasonCode }) + '\n', { mode: 0o600 });
+    const outcome = hookReason ? {hookOutcome: 'deny', hookReason, event: 'fail_closed'} : {hookOutcome: 'allow', event: 'fail_open'};
+    fs.appendFileSync(hookReason || meta.guardRuleIds?.length ? outcomes : spool, JSON.stringify({ ...meta, ...outcome, ...(hookMode ? {hookMode} : {}), ...(hookRules ? {hookRules} : {}), reasonCode }) + '\n', { mode: 0o600 });
   } catch { /* Storage failure is itself fail-open. Never include payload or filesystem error text. */ }
 }
 function normalizeHookOutput(output, options = {}) {

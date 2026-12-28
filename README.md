@@ -76,8 +76,8 @@ Every program starts from a file inside the plugin, with plain arguments:
 
 - `node` runs the hook scripts in `hooks/` (named in `hooks/hooks.json`), the MCP server `runtime/mcp.cjs` (named in `.mcp.json`) and three background helpers the hooks start: `runtime/daemon.cjs`, the worker that checks each call against your policy and signs the ledger; `runtime/session-start.cjs`, which tells the worker that a session started; and `runtime/session-tip.cjs`, which reads the session that just ended with Burn, and that session's signed receipts in the local ledger, to keep one tip and tally line for your next session.
 - One worker serves the whole machine, and it outlives an update: it keeps running for as long as any session that uses it stays open. After you update the plugin, an older worker can therefore still be the one deciding, for new sessions too, and the checks added since its version are not running. The `/agentguard` pane says so in a yellow `Worker:` line, and the new version takes over once the sessions that started the old worker are closed, or sooner if you say so: choose Switch in the pane (press w). The old worker then finishes its writes and stops, and this version's worker takes over for every open session, at this session's next prompt or tool call. Nothing switches by itself: it takes that press, or the same request made from a shell with `node runtime/worker-switch.cjs request` in the plugin folder. Like `node runtime/control.cjs stop`, that program is not kept from an agent; what it can do is bounded instead: a worker of this version or a newer one is never stopped, so a request can only move a machine to a newer worker, and the old worker is only ever asked through its own mailbox, never signalled. A session that starts while an older worker is deciding is told so in one line. Whichever worker answers, a hook never hands it anything that must not be signed.
-- A call is answered in time however large its session has grown. Reading a session for Burn (its tokens, its sub-agents, Burn's pace notes) costs time in proportion to the session, and a hook waits a quarter of a second for the worker. A session that has become slow to read (a read over 40 ms, or transcripts over 8 MB the worker has not read yet) is read after an ordinary call is answered, no sooner after its last read than 25 times what that read took (at least one second, at most two minutes) and only in a quiet moment, two seconds with no call arriving, so the read does not sit on top of a call's other gate or its receipt. Its count on the band can be that far behind between launches. A sub-agent launch is always decided on counts read before its answer, and its hooks wait up to 1.5 seconds for that. A read still occupies the worker while it runs, so in a very large session a call can still arrive during one and time out. In a measured session with 363 sub-agents every call timed out before 0.7.5; from 0.7.7 none did in 74 calls.
-- When a worker starts, it works out every row's hash again from the row's content and follows every link to the row before, and checks the signatures of the newest 32 rows, before it answers a call. A row whose content was changed fails there, so a changed ledger still never gets a worker. Every other signature is checked straight after, in the background, with the signing library's own check; a bad one stops the worker, and every later start then runs the full check first and refuses that ledger until it is put right. Checking every signature before the first answer, as versions before 0.7.4 did, took about 0.75 ms a row, and every call made in that time was allowed unchecked: 23 seconds on a 30,000 row ledger, and the first call of a session even at 2,000 rows. The start now takes under a second on both, and the first call is checked. While a worker starts, calls are allowed unchecked and recorded as such afterwards, as before; that time is now about 20 microseconds a row: 9 seconds on a 434,000 row ledger, and nothing at all on a ledger a worker reads in under a second and a half, where the first call waits for the worker and is checked.
+- Burn reads large sessions during quiet periods. A session that has become slow to read (a read over 40 ms, or transcripts over 8 MB the worker has not read yet) is read after an ordinary call is answered, no sooner after its last read than 25 times what that read took (at least one second, at most two minutes) and only in a quiet moment, two seconds with no call arriving, so the read does not sit on top of a call's other gate or its receipt. Its count on the band can be that far behind between launches. Before a sub-agent launch, Burn reads the latest counts and normally waits up to 1.5 seconds for the worker.
+- When a worker starts, it works out every row's hash again from the row's content and follows every link to the row before, and checks the signatures of the newest 32 rows, before it answers a call. A row whose content was changed fails there, so a changed ledger still never gets a worker. Every other signature is checked straight after, in the background, with the signing library's own check; a bad one stops the worker, and every later start then runs the full check first and refuses that ledger until it is put right. The spend gate can apply local rules while those checks run.
 - `node runtime/week.cjs [YYYY-MM-DD]`, only when you run it yourself, to show and save Burn's local week report (see "Your week, on this machine"). It sends nothing.
 - `ps`, at session start, to find the Claude Code or Codex process the session belongs to, so the worker knows when it has ended.
 - On macOS, for STOP notifications only: `osascript`, and a small notifier app built once from the bundled Swift source with `xcrun swiftc`, `sips`, `iconutil`, `codesign` and `lsregister`. See "Local STOP notifications".
@@ -99,7 +99,7 @@ The hooks in `hooks/hooks.json` run on every tool call, at session start and end
 - **SessionStart** (`session-start.cjs`): shows AgentGuard's startup lines and starts the background helper. Decides nothing.
 - **SessionEnd** (`session-end.cjs`): asks the worker for the session's work receipt, waits at most one second, and always lets the session end.
 - **PreModelSwitch and PostModelSwitch** (`model-switch.cjs`, Claude Code 2.1.251 and later; Codex has no such events, so there the worker notices a changed model from the tool calls): before a switch, shows what re-sending the conversation to the new model costs and, only at or above a limit you set, answers `ask`. It never answers `allow` or `deny`. After a switch, it adds one line to a local file that the worker signs as a ledger row, and the first time this machine runs a model it shows one line. It reads only your local policy, never the conversation, and contacts nothing. See "Model switches" below.
-- **Fail open.** Each hook has two seconds, except PreModelSwitch, which has ten: Claude Code blocks a switch whose hook times out, so the model switch hook gets room for a slow start (it answers in about 40 ms). If it fails, times out or its dependencies are missing, it gives no answer, and the call goes through Claude Code's normal permission flow. The ledger records the call as failed open where it can.
+- **Hook times.** Claude Code gives the spend gate five seconds and PreModelSwitch ten seconds. Each other hook has two seconds. An ordinary admission leaves Claude Code’s own permission checks in place.
 
 ### The mod: what it decides, changes, runs and sends
 
@@ -171,24 +171,41 @@ or charge the spawn twice. Separate installed hooks retain their own policy
 and enforcement mode; the plugin does not disable them.
 
 
-Hooks are **fail-open**. On an internal error, a gate allows the call, exits
-successfully, emits a one-line warning, and records a fail-open event when
-local storage is writable. A dead process, exhausted disk, inaccessible data
-directory, or disabled/untrusted hook can prevent even that record. When the
-signed writer is unavailable but local storage works, the client queues
-content-free recovery metadata. Those pending records are unsigned and are
-not part of the verified chain until the worker recovers them. An absent
-receipt is not evidence that a tool was never used. The host can continue after
-a hook failure or timeout. Do not use this plugin as the sole access control
-for a client document system or payment service.
+### Tool hook timing
 
-The warm worker deadline defaults to 250 ms. Set `hookBudgetMs` to an integer
-from 250 to 1900 in `policy.json` to change it; values above 1900 ms are capped
-to leave 100 ms before the host's two second hook timeout, and a value below
-250 is refused by policy validation (a smaller deadline would time out on
-ordinary calls and fail open). Cold worker startup keeps
-its 1500 ms deadline. These are response budgets, not wall time guarantees:
-process startup, scheduling and a stalled operating system can add delay.
+The spend gate asks the worker to decide each call. If the worker does not
+answer in time, the gate checks the call locally. In enforce mode it applies
+Guard Pack stops, Burn override rules, built-in stops, command rules, tool
+lists, ethical walls and capability limits. It holds a call that needs an
+approval and leaves the approval for the worker to check. In shadow mode
+the gate can warn and lets the host decide. If the policy or the command scan
+cannot be read, only the default Guard Pack stops apply, in either mode.
+
+The hook queues its answer locally when storage is writable. The worker
+records that answer in the signed ledger when it returns. It skips spend
+requests that have expired before it starts them. A pending record is unsigned
+until the worker signs it. A missing receipt does not tell you whether a tool ran.
+
+Codex and Claude Code give the spend gate five seconds. The gate sets aside
+800 ms to answer. Burn and the receipt hook each have two seconds and set
+aside 100 ms. Each hook subtracts time already spent since Node started.
+These limits are best effort. Startup before Node runs and delays in scheduling
+can still take a hook past its host limit. The host can continue after a hook
+failure or timeout. Keep separate access controls for documents and payments.
+
+If a worker is busy for the whole wait, the default waits for an ordinary call
+are 0.25 seconds for Burn, 1.5 seconds for spend and 0.25 seconds for the
+receipt. That adds up to two seconds. On a cold start the waits can reach
+1.5, 3 and 1.5 seconds respectively, up to six seconds on the first call.
+Burn waits up to 1.5 seconds by default for a launch.
+
+Set `hookBudgetMs` in `policy.json` to change the wait for a running worker.
+Older presets saved 250 automatically, so the spend gate reads exactly 250
+as unset and uses 1,500 ms. It honors every integer from 251 through 3,500 ms,
+including shorter waits, and caps larger values at 3,500 ms. Burn and the
+receipt hook keep their 250 ms default and 1,900 ms cap. Each wait is limited
+by the time left for that hook. A running worker that takes too long gets
+no second wait.
 
 Burn's published gateway combines its decision, reservation, receipt and
 ledger writes in one synchronous operation. That operation stays inside the

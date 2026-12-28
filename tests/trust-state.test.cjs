@@ -19,12 +19,22 @@ const reviewedHashes = [
   ['session_start:0:0', '2dc9e51247f007472276c7f3d73cc89fd975d30c6a948767aa5a9152a78e1dbc'],
 ];
 
-test('The four previously reviewed hook hashes still equal the real Codex 0.154 trust capture', () => {
-  const entries = installedTrustEntries(path.join(root, 'compat/codex-0.154/agentguard'));
+test('Only the five second spend timeout changes a reviewed Codex 0.154 hook hash', () => {
+  const installed = path.join(root, 'compat/codex-0.154/agentguard');
+  const entries = installedTrustEntries(installed);
+  // Restore only the old timeout in memory to check all four real captures.
+  const {hooks} = JSON.parse(fs.readFileSync(path.join(installed, 'hooks/hooks.json'), 'utf8'));
+  const spend = hooks.PreToolUse[0].hooks[1];
+  assert.equal(spend.timeout, 5);
+  spend.timeout = 2;
+  const original = trustEntries(hooks);
   // Hooks added after that capture: SessionEnd, and UserPromptSubmit for requests from other agents.
   const later = ['session_end:0:0', 'user_prompt_submit:0:0'];
-  assert.deepEqual(entries.filter(entry => !later.some(suffix => entry.key.endsWith(suffix))), reviewedHashes.map(([suffix, hex]) => ({key: `agentguard@agentguard:hooks/hooks.json:${suffix}`, trusted_hash: `sha256:${hex}`})));
-  // Adding the prompt hook leaves every earlier hook's key and trusted hash unchanged.
+  assert.deepEqual(original.filter(entry => !later.some(suffix => entry.key.endsWith(suffix))), reviewedHashes.map(([suffix, hex]) => ({key: `agentguard@agentguard:hooks/hooks.json:${suffix}`, trusted_hash: `sha256:${hex}`})));
+  // Computed for the new definition, not a new interactive trust capture.
+  const spendHash = 'sha256:455fdb3c27699a146df8f4a6e071f95ee68210e2e512ca1cba53bb6a67e0f972';
+  assert.deepEqual(entries, original.map(entry => entry.key.endsWith('pre_tool_use:0:1')
+    ? {...entry, trusted_hash: spendHash} : entry));
   const prompt = entries.find(entry => entry.key.endsWith('user_prompt_submit:0:0'));
   assert.equal(prompt.trusted_hash, hash('UserPromptSubmit', {type: 'command', command: 'node "${PLUGIN_ROOT}/hooks/prompt-submit.cjs"', timeout: 2}, {}));
 });

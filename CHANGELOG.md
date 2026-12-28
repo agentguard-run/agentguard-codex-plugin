@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.18 (2026-12-27)
+
+- The spend gate has five seconds in Codex and Claude Code. If the worker takes too long, the gate applies local rules in enforce mode and holds calls that need approval. Shadow mode still only warns. If the policy or the command scan cannot be read, only the default Guard Pack stops apply, in either mode.
+- The worker skips expired spend requests and records the answer the hook gave. An approval stays available when the worker skips a request.
+- The spend gate waits 1,500 ms for a running worker by default. A saved `hookBudgetMs` of 250 uses that default. Values from 251 to 3,500 set the wait in milliseconds.
+- The hook definitions changed. After updating in Codex, run the setup command again, start a new session and review `/hooks`.
+
 ## 0.7.17 (2026-12-27)
 
 - Long commands are checked in time that grows with their length, not with its square. A command of 20,000 parts is checked several times faster, and the same holds when the parts sit inside `eval`, `sh -c` or a `$( )` substitution. Decisions are unchanged: the previous and the new check were compared on the repository's command fixtures and on 20,000 generated commands, with identical results.

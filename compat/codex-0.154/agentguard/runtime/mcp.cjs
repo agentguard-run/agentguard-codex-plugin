@@ -502,7 +502,7 @@ function createReader(options = {}) {
 
   function pendingRecovery() {
     let count = 0;
-    for (const name of ['fail-open-pending.ndjson', 'fail-open-pending.ndjson.recovering']) {
+    for (const name of ['fail-open-pending.ndjson', 'fail-open-pending.ndjson.recovering', 'hook-outcomes-pending.ndjson', 'hook-outcomes-pending.ndjson.recovering']) {
       const filename = path.join(dataDir, name);
       try {
         const stat = fs.statSync(filename);
