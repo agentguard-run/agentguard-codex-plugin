@@ -67,11 +67,16 @@ function secretShaped(value) {
   }
   return false;
 }
-// A credential store is protected; a code or documentation file that happens to
-// be named credentials.py (or .js, .go ...) is source, and an env template
-// (.env.example, .env.sample, .env.template, .env.dist) carries no values.
-const SENSITIVE = /(?:^|[/\\])(?:\.env(?!\.(?:example|sample|template|dist|defaults?)(?:[/\\]|$))(?:\.[^/\\]*)?|credentials(?!\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|rb|go|java|kt|kts|rs|c|h|cc|cpp|hpp|cs|php|swift|scala|m|mm|md|rst)(?:[/\\]|$))(?:\.[^/\\]*)?|id_rsa(?:\.pub)?|\.aws|\.ssh|(?:[a-z-]+\.)?keychain(?:-db)?|wallet(?:\.[^/\\]*)?)(?:[/\\]|$)/i;
-const SYSTEM = /^\/etc\/(?:hosts|sudoers|sudoers\.d)(?:\/|$)/;
+// A credential store is protected; a code file that happens to be named credentials.py
+// or wallet.ts, or to sit in a wallet folder, is source (a secret written into it is GP010's).
+// A note in such a folder can be a recovery phrase, so it stays protected. An
+// env template (.env.example, .env.sample, .env.local.template, .env.dist) carries no values.
+const SENSITIVE = /(?:^|[/\\])(?:\.env(?!\.(?:[\w-]+\.)*(?:example|sample|template|dist|defaults?)(?:[/\\]|$))(?:\.[^/\\]*)?|id_rsa(?:\.pub)?|\.aws|\.ssh)(?:[/\\]|$)/i;
+const STORE = /(?:^|[/\\])(?:credentials(?!\.(?:md|rst)$)(?:\.[^/\\]*)?|(?:[a-z-]+\.)?keychain(?:-db)?|wallet(?:\.[^/\\]*)?)(?:[/\\]|$)/i;
+const SOURCE = /[^/\\]\.(?:py|pyi|js|mjs|cjs|ts|mts|cts|tsx|jsx|vue|svelte|astro|rb|go|java|kt|kts|rs|c|h|cc|cpp|hpp|cs|php|swift|scala|dart|sol|m|mm|proto|graphql|html?|css|scss|svg|png|jpe?g|gif|webp|ico)$|(?:^|[/\\])(?:package|tsconfig|composer)\.json$|(?:^|[/\\])(?:Cargo\.toml|go\.mod|Info\.plist)$/i;
+const sensitive = target => SENSITIVE.test(target) || STORE.test(target) && !SOURCE.test(target);
+const SYSTEM = /^(?:\/private)?\/etc\/(?:hosts|sudoers|sudoers\.d)(?:\/|$)/i;
+const KEY_FOLDER = /(?:^|\/)\.(?:aws|ssh)(?:\/|$)/i;
 const MAX_CHARS = 262144, MAX_NODES = 1024;
 // The structured parser reads at most this much of one command string; a longer
 // string is scanned to the cap, marked incomplete, and the raw pass sees it all.
@@ -544,25 +549,42 @@ function templateCopy(list) {
     operands.push(value);
   }
   if (operands.length !== 2 || operands.some(value => !/^[\w./ -]+$/.test(value) || value.startsWith('/')
-    || /(?:^|\/)\.\.(?:\/|$)/.test(value) || SENSITIVE.test(path.posix.dirname(value)))) return false;
+    || /(?:^|\/)\.\.(?:\/|$)/.test(value) || sensitive(path.posix.dirname(value)))) return false;
   const [source, destination] = operands.map(value => path.posix.basename(value));
   return /^\.env\.(?:example|sample|template|dist|defaults?)$/.test(source)
     && /^\.env(?:\.[\w-]+)*$/.test(destination) && !/^\.env\.(?:example|sample|template|dist|defaults?)(?:\.|$)/.test(destination);
 }
+const staysPut = commands => !commands.some(command => command.cwdChanged || /^(?:cd|pushd|popd)$/.test(command.words[0]));
+// A name is judged as written and, for the system files and the key folders, from the folder it is relative to: `hosts` in
+// /etc is /etc/hosts. A project that lives in a folder called wallet stays editable.
+function judgeTargets(targets, commands, folders, found) {
+  const placed = staysPut(commands) ? folders.filter(folder => typeof folder === 'string' && path.posix.isAbsolute(folder)) : [];
+  for (const target of targets) {
+    if (sensitive(target)) found.add('GP009');
+    if (SYSTEM.test(target)) found.add('GP013');
+    if (/^[/~$]/.test(target)) continue;
+    for (const folder of placed) {
+      const full = path.posix.join(folder, target);
+      if (KEY_FOLDER.test(full)) found.add('GP009');
+      if (SYSTEM.test(full)) found.add('GP013');
+    }
+  }
+}
 function writeTargets(tool, input, commands) {
+  const {PATCH_KEY, patchTargets} = require('./codex-patch.cjs');
   const targets = [];
-  const sameDirectory = !commands.some(command => command.cwdChanged || /^(?:cd|pushd|popd)$/.test(command.words[0]));
+  const sameDirectory = staysPut(commands);
   const editorRead = input && typeof input === 'object' && typeof input.command === 'string' && EDITOR_READ.test(input.command) && /(?:editor|edit_tool)$/i.test(tool);
   if (WRITE.test(tool) && !editorRead) {
     const visit = (value, depth = 0) => {
       if (!value || typeof value !== 'object' || depth > 12) return;
       for (const [key, item] of Object.entries(value)) {
         if (/^(?:path|file_path|filepath|filename|file|notebook_path)$/i.test(key) && typeof item === 'string') targets.push(item);
-        if (typeof item === 'string' && /^(?:patch|input|diff)$/i.test(key)) for (const match of item.matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)) targets.push(match[1]);
+        if (typeof item === 'string' && PATCH_KEY.test(key)) for (const target of patchTargets(item)) targets.push(target);
         if (item && typeof item === 'object') visit(item, depth + 1);
       }
     };
-    if (typeof input === 'string') for (const match of input.matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)) targets.push(match[1]);
+    if (typeof input === 'string') for (const target of patchTargets(input)) targets.push(target);
     else visit(input);
   }
   for (const {words: list, redirects} of commands) {
@@ -582,6 +604,10 @@ function writeTargets(tool, input, commands) {
 function scanGuardPack(tool, input, options = {}) {
   const found = new Set(); let reason;
   const values = [];
+  // A shell tool can name its own folder. Codex sends that folder as the working directory already; a host that
+  // does not, or that ignores the field, runs in the session's. Both are judged.
+  const declared = SHELL.test(tool) ? [input?.workdir, input?.cwd].find(value => typeof value === 'string') : undefined;
+  const folders = declared === undefined ? [options.cwd] : [options.cwd, path.posix.resolve(typeof options.cwd === 'string' ? options.cwd : '/', declared)];
   const commandValues = SHELL.test(tool) ? (typeof input === 'string' ? [input] : [input?.command, input?.cmd, input?.script].flat().filter(value => typeof value === 'string')) : [];
   try {
     strings(input, values);
@@ -662,7 +688,7 @@ function scanGuardPack(tool, input, options = {}) {
     }
     const targets = writeTargets(tool, input, commands);
     for (const id of dangerousRules(tool, input, commands, values, targets, resolveTarget)) found.add(id);
-    for (const target of targets) { if (SENSITIVE.test(target)) found.add('GP009'); if (SYSTEM.test(target)) found.add('GP013'); }
+    judgeTargets(targets, commands, folders, found);
   } catch { reason = 'guard_scan_incomplete'; }
   if (reason === 'guard_scan_incomplete') {
     // Raw text is a fallback only. A clean parse never turns quoted examples
@@ -682,7 +708,7 @@ function scanGuardPack(tool, input, options = {}) {
       }
     }
     if (values.some(secretShaped)) found.add('GP010');
-    for (const target of writeTargets(tool, input, [])) { if (SENSITIVE.test(target)) found.add('GP009'); if (SYSTEM.test(target)) found.add('GP013'); }
+    judgeTargets(writeTargets(tool, input, []), [], folders, found);
   }
   return {ruleIds: [...found].sort(), ...(reason ? {reason} : {})};
 }

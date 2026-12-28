@@ -24,7 +24,7 @@ apply independently.
 | GP006 | Infrastructure | terraform apply/destroy with auto-approve enabled | Terraform would apply infrastructure changes without interactive approval. |
 | GP007 | Infrastructure | kubectl delete namespace/ns, excluding dry runs | Kubernetes would delete a namespace. |
 | GP008 | Infrastructure | aws/gcloud delete, terminate or disable verbs | A cloud command would delete, terminate or disable a resource. |
-| GP009 | Sensitive writes | Writes to environment, credentials, private-key, wallet and credential-directory paths | A write targets a credential, private-key, wallet or environment file. |
+| GP009 | Sensitive writes | Writes to environment, credentials, private-key, wallet and credential-directory paths. Code files such as `credentials.py` or `src/wallet/index.ts`, and env templates such as `.env.local.example`, are not stores | A write targets a credential, private-key, wallet or environment file. |
 | GP010 | Secret arguments | AWS, GitHub, Stripe, OpenAI or Anthropic key shapes in argument names or values | An argument contains a known secret-key format. |
 | GP011 | System security | chmod 777/0777 | Permissions would allow every local user to write and execute the target. |
 | GP012 | System security | Recognized firewall disable, stop or flush commands | A command would turn off or flush a local firewall. |
@@ -105,7 +105,15 @@ process. Raw findings are added to the human message after the worker replies.
 Only fixed element counts, scan status and digests cross IPC or reach receipts.
 Codex approval is bound to the input, policy and scanned before state. See
 [website preset and page guard](../README.md#website-preset-and-page-guard)
-for configuration, supported tools, the 2 MB limit and fail-open behavior.
+for configuration, supported tools, the limits, and what happens when a check
+cannot finish or an edit cannot be read.
+
+Codex patches are read the way Codex 0.180 reads and applies them. File names in
+an edit are judged as written and from the folder the edit runs in, so `hosts`
+in `/etc` is `/etc/hosts`. A shell command is judged from its own folder too, but not
+after a `cd` inside it: `cd /etc && echo x > hosts` is not seen. A patch whose form Codex would refuse is read loosely:
+every line that looks like a file header counts. The page guard can ask about an
+edit that Codex then refuses for another reason; it never waits for that.
 Shell rewrites and arbitrary generated markup are outside GP020's coverage.
 
 This is a bounded literal-command check, not a complete shell interpreter.

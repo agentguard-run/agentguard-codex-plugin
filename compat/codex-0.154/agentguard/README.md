@@ -671,9 +671,11 @@ parsed. Unknown editor formats, generated markup, JavaScript runtime behavior
 and same-type element replacements can evade a count comparison. Internal
 links are relative destinations, excluding fragments, query-only links and
 absolute URLs. Files over 2 MB are skipped with a notice. Symlinks, unreadable
-files, unsupported edits, ambiguous replacements and scan limits fail open
-with a notice and a content-free event. A call checks at most 32 files with a
-100 ms scan budget. Concurrent changes after the hook returns are outside its
+files, pages in a remote Codex environment, unsupported edits and ambiguous replacements fail open with a notice
+and a content-free event. A call has three seconds and room for 64 MB of
+pages. If that is not enough, your GP020 setting (`ask`, `stop` or `warn`)
+applies to the edit, and an approval then covers only the same edit to the
+same files, as long as their size and times have not changed. Concurrent changes after the hook returns are outside its
 control. The website profile in `scripts/measure-overhead.cjs` measures real
 hooks, including a 2 MB page, IPC and signing, against a 250 ms warm p95 budget.
 See the [1,000-call measurement](docs/website-overhead.json), including the maximum

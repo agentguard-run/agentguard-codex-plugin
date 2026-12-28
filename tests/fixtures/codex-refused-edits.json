@@ -1,0 +1,22 @@
+[
+["a move after a change","*** Begin Patch\n*** Update File: b.txt\n@@\n-a\n*** Move to: c.txt\n*** End Patch"],
+["two moves","*** Begin Patch\n*** Update File: b.txt\n*** Move to: c.txt\n*** Move to: e.txt\n@@\n-a\n*** End Patch"],
+["a change with no lines","*** Begin Patch\n*** Update File: b.txt\n@@\n*** End Patch"],
+["a change with no lines before another","*** Begin Patch\n*** Update File: b.txt\n@@\n@@\n-a\n*** End Patch"],
+["a change with no lines before a file","*** Begin Patch\n*** Update File: b.txt\n@@\n*** Delete File: b.txt\n*** End Patch"],
+["a move and nothing else","*** Begin Patch\n*** Update File: b.txt\n*** Move to: c.txt\n*** End Patch"],
+["an update with no change","*** Begin Patch\n*** Update File: b.txt\n*** End Patch"],
+["End of File in a change with no lines","*** Begin Patch\n*** Update File: b.txt\n@@\n*** End of File\n*** End Patch"],
+["text after End of File","*** Begin Patch\n*** Update File: b.txt\n@@\n-a\n*** End of File\n+x\n*** End Patch"],
+["a line with no sign","*** Begin Patch\n*** Update File: b.txt\n@@\n-a\nx\n*** End Patch"],
+["a blank line after a deletion","*** Begin Patch\n*** Delete File: b.txt\n\n*** End Patch"],
+["a line with no plus in a new file","*** Begin Patch\n*** Add File: c.txt\n x\n*** End Patch"],
+["a line before the first file","*** Begin Patch\nx\n*** Delete File: b.txt\n*** End Patch"],
+["text after the end","*** Begin Patch\n*** Delete File: b.txt\n*** End Patch\nx\n*** End Patch"],
+["lines that are not there","*** Begin Patch\n*** Update File: b.txt\n@@\n-z\n*** End Patch"],
+["a context line that is not there","*** Begin Patch\n*** Update File: b.txt\n@@ z\n-a\n*** End Patch"],
+["its context line is the only match","*** Begin Patch\n*** Update File: b.txt\n@@ b\n-b\n*** End Patch"],
+["a file that is not there","*** Begin Patch\n*** Update File: c.txt\n@@\n-a\n*** End Patch"],
+["two environments","*** Begin Patch\n*** Environment ID: x\n*** Environment ID: y\n*** Delete File: b.txt\n*** End Patch"],
+["an environment with no name","*** Begin Patch\n*** Environment ID: \n*** Delete File: b.txt\n*** End Patch"]
+]

@@ -167,6 +167,7 @@ async function run(gate, options = {}) {
         const local = require('./local-decision.cjs');
         const fallback = launch ? await local.launchFallback(meta, seen, {...paths, until: hookStart + LAUNCH_END_MS}) : local.spendFallback(meta, seen);
         ({output, hookReason} = fallback);
+        try { output = require('./page-guard.cjs').decorate(output, meta, hookReason === 'approval_unchecked:GP020'); } catch { /* The answer stands without its list of removed parts. */ }
         answered = fallback;
         cause = fallback.cause ?? cause;
       } else if (gate === 'burn') {

@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
+const {APPLY_PATCH, patchText, patchTargets, patchFiles, applyUpdate} = require('./codex-patch.cjs');
 const MAX_BYTES = 2 * 1024 * 1024;
 const PAGE = /\.(?:html?|mdx?|astro|vue|svelte|jsx|tsx|njk|liquid)$/i;
 const CONFIG = /^(?:robots\.txt|sitemap[^/]*\.xml|\.htaccess|_redirects|vercel\.json|netlify\.toml)$/i;
@@ -31,7 +32,7 @@ function inventory(source, file, check = () => {}) {
   const add = key => { counts[key] = (counts[key] ?? 0) + 1; };
   const markdown = /\.mdx?$/i.test(file);
   // Examples in comments, fenced code and inline code are not page elements.
-  let text = source.replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(/\{\/\*[\s\S]*?(?:\*\/\}|$)/g, '');
+  let text = source.replace(/\r\n?/g, '\n').replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(/\{\/\*[\s\S]*?(?:\*\/\}|$)/g, '');
   if (markdown) {
     let fence = null;
     text = text.split('\n').map(line => {
@@ -87,7 +88,7 @@ function inventory(source, file, check = () => {}) {
         if (cells.every(cell => /^:?-{3,}:?$/.test(cell.trim()))) add('table');
       }
       if (/^ {0,3}\[[^\]]+\]:/.test(lines[i])) continue;
-      for (const link of lines[i].matchAll(/(!?)\[([^\[\]\n]*)\](?:\(\s*<?([^\s)>\[]+)>?[^)[\n]*\)|\[([^\[\]\n]*)\])/g)) {
+      for (const link of lines[i].matchAll(LINK)) {
         if (link[1]) add('img');
         else { const target = link[3] ?? references.get((link[4] || link[2]).toLowerCase()); if (internal(target)) increment(links, target); }
       }
@@ -98,10 +99,11 @@ function inventory(source, file, check = () => {}) {
 function removed(before, after) {
   return [...before].flatMap(([name, count]) => count > (after.get(name) ?? 0) ? [[name, count - (after.get(name) ?? 0)]] : []);
 }
+// Text, or undefined for a file that is not there: an empty robots.txt is not a missing one.
 function compare(before, after, file, check) {
   if (before === after) return {counts: {}, components: [], links: []};
   if (CONFIG.test(path.basename(file))) return {counts: {site_config: 1}, components: [], links: []};
-  const a = inventory(before, file, check), b = inventory(after, file, check), counts = {};
+  const a = inventory(before ?? '', file, check), b = inventory(after ?? '', file, check), counts = {};
   for (const key of Object.keys(a.counts)) if (a.counts[key] > (b.counts[key] ?? 0)) counts[key] = a.counts[key] - (b.counts[key] ?? 0);
   const components = removed(a.components, b.components), links = removed(a.links, b.links);
   for (const [key, values] of [['component', components], ['canonical', removed(a.canonicals, b.canonicals)], ['internal_link', links]]) {
@@ -109,69 +111,82 @@ function compare(before, after, file, check) {
   }
   return {counts, components, links};
 }
+// Claude Code reads and writes a page with a UTF-16 mark as UTF-16.
+function decode(bytes) {
+  const mark = bytes.length > 1 ? bytes.readUInt16BE(0) : 0;
+  if (mark !== 0xFFFE && mark !== 0xFEFF) return bytes.toString('utf8');
+  const text = bytes.subarray(2, bytes.length - bytes.length % 2);
+  return (mark === 0xFFFE ? text : Buffer.from(text).swap16()).toString('utf16le');
+}
+// Its text, null when it is too large, undefined when there is no such file; and the bytes it took.
 function read(file) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error('page_file_not_regular');
-    if (stat.size > MAX_BYTES) return null;
-    const buffer = Buffer.alloc(MAX_BYTES + 1); let bytes = 0, n;
-    do { n = fs.readSync(fd, buffer, bytes, buffer.length - bytes, null); bytes += n; } while (n && bytes < buffer.length);
-    return bytes > MAX_BYTES ? null : buffer.toString('utf8', 0, bytes);
-  } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+    if (stat.size > MAX_BYTES) return {text: null, bytes: 0};
+    let buffer = Buffer.allocUnsafe(stat.size + 1), bytes = 0, n;
+    do {
+      // The file grew while it was read.
+      if (bytes === buffer.length) buffer = Buffer.concat([buffer], MAX_BYTES + 1);
+      n = fs.readSync(fd, buffer, bytes, buffer.length - bytes, null); bytes += n;
+    } while (n && bytes <= MAX_BYTES);
+    return {text: bytes > MAX_BYTES ? null : decode(buffer.subarray(0, bytes)), bytes};
+  } catch (error) { if (error.code === 'ENOENT') return {text: undefined, bytes: 0}; throw error; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
+// Which file this is and whether it changed, without reading it.
+function fileState(file) {
+  try { const stat = fs.lstatSync(file, {bigint: true}); return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String); } catch { return null; }
+}
+// The target is taken whole (a lookahead is never re-entered), so an unclosed link costs one pass over its line.
+const LINK = /(!?)\[([^\[\]\n]*)\](?:\(\s*<?(?=([^\s)>\[]+))\3>?[^)[\n]*\)|\[([^\[\]\n]*)\])/g;
+const plainQuotes = text => text.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"');
+const unix = text => text.replace(/\r\n/g, '\n');
 function replacement(before, edit) {
-  const old = edit.old_string ?? edit.old_str ?? edit.oldText, next = edit.new_string ?? edit.new_str ?? edit.newText;
-  if (typeof old !== 'string' || !old || typeof next !== 'string') throw new Error('page_edit_unsupported');
-  const at = before.indexOf(old);
-  if (at < 0 || !edit.replace_all && before.indexOf(old, at + old.length) >= 0) throw new Error('page_edit_ambiguous');
-  return edit.replace_all ? before.split(old).join(next) : before.slice(0, at) + next + before.slice(at + old.length);
+  let old = edit.old_string ?? edit.old_str ?? edit.oldText; const next = edit.new_string ?? edit.new_str ?? edit.newText;
+  if (typeof old !== 'string' || typeof next !== 'string') throw new Error('page_edit_unsupported');
+  // Claude Code makes a new file, or fills an empty one, from an edit that looks for nothing.
+  if (!old && !before?.trim()) return next;
+  if (!old || typeof before !== 'string') throw new Error('page_edit_unsupported');
+  // The editor matches a page with Windows line ends by its text, whichever line ends the edit has.
+  before = unix(before); old = unix(old);
+  // Claude Code also finds the text when only its quotes are typographic. Both forms have the same length.
+  let text = before, find = old;
+  if (!text.includes(find)) { text = plainQuotes(before); find = plainQuotes(old); }
+  let at = text.indexOf(find);
+  if (at < 0 || !edit.replace_all && text.indexOf(find, at + find.length) >= 0) throw new Error('page_edit_ambiguous');
+  let output = '', from = 0;
+  for (; at >= 0; at = edit.replace_all ? text.indexOf(find, from) : -1) { output += before.slice(from, at) + next; from = at + find.length; }
+  return output + before.slice(from);
 }
-// Exact patch reconstruction. Unsupported or mismatched hunks are reported,
-// never guessed. Nothing is written to the target files.
-function patched(before, lines) {
-  let output = before.replace(/\r\n/g, '\n').split('\n'), cursor = 0;
-  if (output.at(-1) === '') output.pop();
-  for (let i = 0; i < lines.length;) {
-    const header = lines[i].startsWith('@@') ? lines[i++].slice(2).trim() : '';
-    if (header && !/^[-+]\d/.test(header)) { const at = output.indexOf(header, cursor); if (at < 0) throw new Error('page_patch_context'); cursor = at + 1; }
-    const old = [], next = []; let eof = false;
-    while (i < lines.length && !lines[i].startsWith('@@')) {
-      const line = lines[i++];
-      if (line === '*** End of File') { eof = true; break; }
-      if (line === '\\ No newline at end of file') continue;
-      if (line[0] === ' ' || line[0] === '-') old.push(line.slice(1));
-      if (line[0] === ' ' || line[0] === '+') next.push(line.slice(1));
-      if (!/^[ +\-]/.test(line)) throw new Error('page_patch_unsupported');
-    }
-    let at = old.length ? -1 : output.length;
-    // Compare a joined context with indexOf to avoid quadratic hunk matching.
-    if (old.length) {
-      const haystack = '\n' + output.slice(cursor).join('\n') + '\n', needle = '\n' + old.join('\n') + '\n';
-      const offset = eof ? haystack.endsWith(needle) ? haystack.length - needle.length : -1 : haystack.indexOf(needle);
-      if (offset >= 0) at = cursor + (haystack.slice(0, offset).match(/\n/g)?.length ?? 0);
-    }
-    if (at < 0) throw new Error('page_patch_mismatch');
-    output = output.slice(0, at).concat(next, output.slice(at + old.length)); cursor = at + next.length;
-  }
-  return output.join('\n') + '\n';
-}
-function scan(tool, input, {cwd = process.cwd(), threshold = 3} = {}) {
+// Three seconds is far more than any page needs and fits the hook's own time; see budget.cjs. The size limit is for memory.
+const SCAN_MS = 3000, MAX_TOTAL = 64 * 1024 * 1024;
+function scan(tool, input, {cwd = process.cwd(), threshold = 3, remote = false} = {}) {
   const counts = {}, components = [], links = [], files = new Map();
-  let skippedFiles = 0, errors = 0, totalBytes = 0;
-  const deadline = performance.now() + 100;
-  const check = () => { if (performance.now() > deadline) throw new Error('page_scan_budget'); };
+  let skippedFiles = 0, errors = 0, totalBytes = 0, incomplete = false;
+  const deadline = performance.now() + SCAN_MS;
+  const stop = () => { incomplete = true; throw new Error('page_scan_budget'); };
+  const check = () => { if (performance.now() > deadline) stop(); };
+  // An edit that could not be rebuilt is reported. One this check had no room to finish follows the owner's setting.
+  const failed = () => { if (!incomplete) errors++; };
+  const resolve = name => path.resolve(cwd, name);
   if (!EDIT.test(tool) || input?.command === 'view') return null;
+  const patch = APPLY_PATCH.test(tool) ? patchText(input) : undefined;
+  const named = patch === undefined ? [input?.file_path ?? input?.path ?? input?.filepath ?? input?.filename ?? input?.file] : patchTargets(patch);
+  const pages = named.filter(name => typeof name === 'string').map(resolve).filter(protectedFile);
+  if (!pages.length && named.length && named.every(name => typeof name === 'string')) return null;
   const get = (name, force = false) => {
     check();
     if (typeof name !== 'string') throw new Error('page_path_missing');
-    const file = path.resolve(cwd, name);
+    const file = resolve(name);
     if (!force && !protectedFile(file)) return null;
     if (!files.has(file)) {
-      if (files.size >= 32 || totalBytes > 8 * MAX_BYTES) throw new Error('page_scan_budget');
-      const before = read(file); totalBytes += before?.length ?? 0;
+      // The page is on another machine: the file of that name here says nothing about it.
+      if (remote) throw new Error('page_remote');
+      const {text: before, bytes} = read(file); totalBytes += bytes;
+      if (totalBytes > MAX_TOTAL) stop();
       if (before === null) skippedFiles++;
       files.set(file, {before, after: before});
     }
@@ -181,44 +196,41 @@ function scan(tool, input, {cwd = process.cwd(), threshold = 3} = {}) {
     const item = get(name, force);
     if (item && item.after !== null) {
       item.after = transform(item.after);
-      if (typeof item.after !== 'string') throw new Error('page_edit_unsupported');
+      if (item.after === undefined) return;
+      if (typeof item.after !== 'string') { item.after = item.before; throw new Error('page_edit_unsupported'); }
       if (Buffer.byteLength(item.after) > MAX_BYTES) { skippedFiles++; item.after = null; }
     }
   };
+  let beforeSha256;
   try {
-    const patch = typeof input === 'string' ? input : input?.patch ?? input?.input ?? input?.diff;
-    if (/(?:^|[._])apply_patch$/i.test(tool)) {
+    if (APPLY_PATCH.test(tool)) {
       if (typeof patch !== 'string') throw new Error('page_patch_missing');
-      const lines = patch.replace(/\r\n/g, '\n').split('\n');
-      for (let i = 0; i < lines.length; i++) {
+      const changes = patchFiles(patch), followed = new Set();
+      // Codex applies one file after the other. A page can get its text from a file that is none, over several moves.
+      for (const {name, move} of changes.toReversed()) if (move !== undefined && (protectedFile(resolve(move)) || followed.has(resolve(move)))) followed.add(resolve(name));
+      for (const {kind, name, move, chunks, content} of changes) {
         check();
-        const entry = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(lines[i]);
-        if (!entry) continue;
-        const [, kind, file] = entry, body = []; let move;
-        while (i + 1 < lines.length && !/^\*\*\* (?:(?:Add|Update|Delete) File:|End Patch)/.test(lines[i + 1])) {
-          const line = lines[++i];
-          if (line.startsWith('*** Move to: ')) move = line.slice(13); else body.push(line);
-        }
         try {
-          update(file, before => kind === 'Delete' ? '' : kind === 'Add' ? body.map(line => { if (!line.startsWith('+')) throw new Error('page_patch_add'); return line.slice(1); }).join('\n') + '\n' : patched(before, body), move && protectedFile(move));
-          if (move && protectedFile(move)) {
-            const target = get(move), source = files.get(path.resolve(cwd, file));
-            if (target && source) target.after = source.after;
-          }
-          if (move && files.has(path.resolve(cwd, file))) files.get(path.resolve(cwd, file)).after = '';
-        } catch { errors++; }
+          update(name, before => kind === 'Delete' ? undefined : kind === 'Add' ? content : applyUpdate(before, chunks, check), followed.has(resolve(name)));
+          if (move === undefined) continue;
+          const source = files.get(resolve(name)), target = get(move, followed.has(resolve(move)));
+          if (target && source) target.after = source.after;
+          if (source) source.after = undefined;
+        } catch { failed(); }
       }
     } else {
       const file = input?.file_path ?? input?.path ?? input?.filepath ?? input?.filename ?? input?.file;
       update(file, before => {
         if (input.command === 'insert') {
-          if (!Number.isSafeInteger(input.insert_line) || input.insert_line < 0 || typeof input.new_str !== 'string') throw new Error('page_insert_invalid');
-          const lines = before.split('\n'); if (input.insert_line > lines.length) throw new Error('page_insert_invalid');
-          lines.splice(input.insert_line, 0, input.new_str); return lines.join('\n');
+          const added = input.insert_text ?? input.new_str;
+          if (!Number.isSafeInteger(input.insert_line) || input.insert_line < 0 || typeof added !== 'string') throw new Error('page_insert_invalid');
+          const lines = (before ?? '').split('\n'); if (input.insert_line > lines.length) throw new Error('page_insert_invalid');
+          lines.splice(input.insert_line, 0, added); return lines.join('\n');
         }
-        if (Array.isArray(input.edits)) return input.edits.reduce(replacement, before);
-        if ('old_string' in input || 'old_str' in input || 'oldText' in input) return replacement(before, input);
-        return input.content ?? input.contents ?? input.file_text ?? input.text;
+        const edits = Array.isArray(input.edits) ? input.edits : 'old_string' in input || 'old_str' in input || 'oldText' in input ? [input] : null;
+        if (!edits) return input.content ?? input.contents ?? input.file_text ?? input.text ?? null;
+        const after = edits.reduce((text, one) => { check(); return replacement(text, one); }, before);
+        return before !== undefined && after === unix(before) ? before : after;
       });
     }
     for (const [file, item] of files) {
@@ -226,13 +238,20 @@ function scan(tool, input, {cwd = process.cwd(), threshold = 3} = {}) {
       try {
         check(); const result = compare(item.before, item.after, file, check);
         for (const [key, count] of Object.entries(result.counts)) counts[key] = (counts[key] ?? 0) + count;
-        components.push(...result.components); links.push(...result.links);
-      } catch { errors++; }
+        for (const one of result.components) components.push(one);
+        for (const one of result.links) links.push(one);
+      } catch { failed(); }
     }
-  } catch { errors++; }
-  if (!files.size && !errors) return null;
-  const triggered = Object.entries(counts).some(([key, n]) => key === 'internal_link' ? n >= threshold : n > 0);
-  return {meta: {counts, beforeSha256: hash(JSON.stringify([...files].map(([file, item]) => [file, item.before === null ? null : hash(item.before)]))),
+    beforeSha256 = hash(JSON.stringify([...files].map(([file, item]) => [file, item.before === null ? null : item.before === undefined ? 'missing' : hash(item.before)])));
+  } catch { failed(); }
+  // Also after an edit that could not be rebuilt: the time it took is what counts here.
+  if (performance.now() > deadline) incomplete = true;
+  if (!files.size && !errors && !incomplete) return null;
+  const triggered = incomplete || Object.entries(counts).some(([key, n]) => key === 'internal_link' ? n >= threshold : n > 0);
+  // An approval for an edit that was not fully read covers only the same edit to the same files, again not fully read.
+  if (incomplete) beforeSha256 = hash(JSON.stringify(['incomplete', ...[...new Set(named)].map(name => typeof name === 'string' ? [resolve(name), fileState(resolve(name))] : null)]));
+  beforeSha256 ??= hash(JSON.stringify([...files.keys()]));
+  return {incomplete, meta: {counts, beforeSha256,
     skippedFiles, errors, ...(errors ? {event: 'fail_open'} : {})}, triggered, components, links};
 }
 function summary(result) {
@@ -265,12 +284,13 @@ function validate(meta, config) {
   if (meta === undefined) return;
   if (!receiptValid(meta) || meta.policySha256 !== policyHash(config)) throw new Error('page_guard_metadata_invalid');
 }
-function decorate(output, meta) {
+// `held`: the page rule held this edit in words that do not name it (Codex, when the worker did not answer).
+function decorate(output, meta, held = false) {
   const result = local.get(meta); if (!result) return output;
   const hook = output.hookSpecificOutput;
-  const mentioned = /\bGP020\b/.test((hook?.permissionDecisionReason ?? '') + (output.systemMessage ?? ''));
+  const mentioned = held || /\bGP020\b/.test((hook?.permissionDecisionReason ?? '') + (output.systemMessage ?? ''));
   if (result.triggered && mentioned) {
-    const detail = summary(result);
+    const detail = [summary(result), result.incomplete ? 'AgentGuard could not finish checking the pages in this edit, so your page rule applies to it.' : ''].filter(Boolean).join(' ');
     if (hook?.permissionDecisionReason) output = {...output, hookSpecificOutput: {...hook, permissionDecisionReason: detail + '\n' + hook.permissionDecisionReason}};
     else output = {...output, systemMessage: detail + '\n' + output.systemMessage};
   }

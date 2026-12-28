@@ -119,7 +119,7 @@ async function run(argv, options = {}) {
         ? `Codex holds the call. To allow once, run this in your own terminal and follow what it prints (to decline, do nothing): ${prefix} pending`
         : `Codex holds the call. ${OWNER_FALLBACK}`;
       return `${builtIn.id}: ${builtIn.reason} Effective action: ${state.config.guardPack.rules[builtIn.id]}.`
-        + (builtIn.id === 'GP020' ? ` Internal link threshold: ${state.config.guardPack.pageGuard?.internalLinkThreshold ?? 3}. Checks edit and write tools; shell rewrites are not parsed. Files over 2 MB are skipped with a notice. Scan errors fail open with a recorded event. Claude Code asks in its permission prompt; ${codexHold}` : '');
+        + (builtIn.id === 'GP020' ? ` Internal link threshold: ${state.config.guardPack.pageGuard?.internalLinkThreshold ?? 3}. Checks edit and write tools; shell rewrites are not parsed. Files over 2 MB are skipped with a notice. Scan errors fail open with a recorded event. A check that cannot finish in three seconds follows this setting. Claude Code asks in its permission prompt; ${codexHold}` : '');
     }
     const rule = (state.config.commandRuleGroups ?? [state.config.commandRules ?? []]).flat().find(rule => rule.id === args[0]);
     if (rule) return `${rule.id}: ${rule.action} ${rule.match?.replaceAll('-', ' ') ?? `shell commands matching ${JSON.stringify(rule.pattern)}`}. Last match wins within a policy layer; Team constraints still apply.`;

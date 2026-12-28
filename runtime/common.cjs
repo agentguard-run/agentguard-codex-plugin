@@ -110,7 +110,7 @@ function metadata(raw, gate) {
       commands = require('./command-policy.cjs').scanCommands(config, toolName, raw.tool_input, {cwd: raw.cwd, workspace: process.env.CLAUDE_PROJECT_DIR, transcriptPath: raw.transcript_path});
       if (config.guardPack?.rules?.GP020 && config.guardPack.rules.GP020 !== 'off') {
         const scanner = require('./page-guard.cjs');
-        page = scanner.scan(toolName, raw.tool_input, {cwd: raw.cwd, threshold: config.guardPack.pageGuard?.internalLinkThreshold ?? 3});
+        page = scanner.scan(toolName, raw.tool_input, {cwd: raw.cwd, threshold: config.guardPack.pageGuard?.internalLinkThreshold ?? 3, remote: raw.tool_target_is_remote === true});
         if (page) {
           page.meta.policySha256 = scanner.policyHash(config.guardPack);
           if (page.triggered) guard.ruleIds.push('GP020');

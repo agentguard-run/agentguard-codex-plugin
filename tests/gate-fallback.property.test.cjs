@@ -68,10 +68,13 @@ test('G1: seeded calls agree with the enforce and shadow table when the worker n
     const asked = reason?.startsWith('approval_asked:');
     assert.equal(matrix.permission(output), asked ? 'ask' : reason ? 'deny' : 'allow', 'case ' + i + ' ' + reason + ' ' + text);
     assert.match(stderr, asked ? /asked for your approval/ : reason ? /refused/ : /allowed/);
-    if (asked) assert.equal(text, `AgentGuard ${reason.slice('approval_asked:'.length)} requires your approval. Allow this one call in the permission prompt.`);
+    // The page guard says what the edit removes or changes, as it does when the worker answers.
+    const found = raw.tool_input?.file_path === 'robots.txt' ? 'This edit changes 1 site indexing or redirect file.\n' : '';
+    if (found && reason) assert.ok(text.startsWith(found), text);
+    if (asked) assert.equal(text, `${found}AgentGuard ${reason.slice('approval_asked:'.length)} requires your approval. Allow this one call in the permission prompt.`);
     else if (reason) {
       assert.ok(text.endsWith(ending.trim()));
-      if (reason.startsWith('approval_unchecked:')) assert.equal(text, held);
+      if (reason.startsWith('approval_unchecked:')) assert.equal(text, found + held);
       else if (reason === 'guard_pack') assert.match(text, /^AgentGuard STOP GP001.*guard_pack:GP001:stop/);
       else if (reason.startsWith('burn_override:')) {
         assert.match(text, /overrides come from the person/i);

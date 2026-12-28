@@ -176,12 +176,13 @@ function spellings(value, ctx) {
   }
   return {list, uncertain};
 }
-function stateTarget(value, ctx) {
+// `named`: the whole value is a file an edit names, so it is one whatever it looks like. A word of a command has to look like a path.
+function stateTarget(value, ctx, named = false) {
   if (STATE_VARIABLES.test(value)) return true;
   // An option value (of=..., --target-directory=...) is a path too.
   for (const candidate of value.includes('=') ? [value, value.slice(value.indexOf('=') + 1)] : [value]) {
     const expanded = expandHome(candidate);
-    if (!(/^(?:[~$./]|.*\/)/.test(expanded) || STATE_NAMES.has(path.basename(expanded)))) continue;
+    if (!(named && candidate === value || /^(?:[~$./]|.*\/)/.test(expanded) || STATE_NAMES.has(path.basename(expanded)))) continue;
     if (inside(realTarget(path.resolve(ctx.cwd, expanded), ctx.memo), ctx.roots())) return true;
   }
   return false;
@@ -266,9 +267,13 @@ function uncertainReaches(item, ctx) {
   return {state: inside(start, ctx.roots()) || ancestorOf(start, ctx.roots()), cli: inside(start, runtime) || ancestorOf(start, runtime)};
 }
 const PATH_KEYS = /^(?:path|file_path|filepath|filename|file|notebook_path|destination|dest|destination_path|target|target_path|new_path|newPath|to|source|src|source_path|from|old_path|oldPath)$/i;
+// Keys that name the file an edit tool writes. The others can hold replacement text.
+const FILE_KEYS = /^(?:path|file_path|filepath|filename|file|notebook_path)$/i;
 const PATH_SHAPED = /^(?:~|[A-Za-z]:)?[\\/][^\r\n]*$|^\.{1,2}[\\/][^\r\n]*$|^[^\s]+[\\/][^\s]+$/;
+// Pairs of a path and whether the input names it as a file.
 function writePaths(input) {
-  const targets = [], markers = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm;
+  const {PATCH_KEY, patchTargets} = require('./codex-patch.cjs');
+  const targets = [], patched = text => { for (const target of patchTargets(text)) targets.push([target, true]); };
   const visit = (value, depth = 0) => {
     if (!value || typeof value !== 'object' || depth > 12) return;
     for (const [key, item] of Object.entries(value)) {
@@ -279,13 +284,13 @@ function writePaths(input) {
       const listed = PATH_KEYS.test(key);
       for (const entry of Array.isArray(item) ? item : [item]) {
         if (typeof entry !== 'string') continue;
-        if (listed || entry.length <= 4096 && PATH_SHAPED.test(entry)) targets.push(entry);
+        if (listed || entry.length <= 4096 && PATH_SHAPED.test(entry)) targets.push([entry, FILE_KEYS.test(key)]);
       }
-      if (typeof item === 'string' && /^(?:patch|input|diff)$/i.test(key)) for (const match of item.matchAll(markers)) targets.push(match[1]);
+      if (typeof item === 'string' && PATCH_KEY.test(key)) patched(item);
       if (item && typeof item === 'object') visit(item, depth + 1);
     }
   };
-  if (typeof input === 'string') for (const match of input.matchAll(markers)) targets.push(match[1]);
+  if (typeof input === 'string') patched(input);
   else visit(input);
   return targets;
 }
@@ -478,8 +483,8 @@ function categories(tool, input, options) {
     }
     if (ctx.incomplete) for (const list of lines) rawCategories(list, found);
     if (WRITE.test(tool) && !(typeof input?.command === 'string' && input.command === 'view')) {
-      for (const target of writePaths(input)) {
-        if (stateTarget(unescape(target), ctx)) stop('plugin_state');
+      for (const [target, named] of writePaths(input)) {
+        if (stateTarget(unescape(target), ctx, named)) stop('plugin_state');
         if (burnStateTarget(unescape(target), ctx)) override('file');
       }
     }

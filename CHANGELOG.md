@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.21 (2026-12-28)
+
+If you use AgentGuard in Codex, update.
+
+- Edits made with Codex's own edit tool are checked. Codex passes an edit to hooks under a field name this plugin did not read, so the protection of AgentGuard's and Burn's own files, the rules for secret files (GP009) and system files (GP013) and the page guard (GP020) did not see those edits. Now they do, also when Codex takes the edit out of a shell command.
+- A file name in an edit is judged from the folder the edit runs in, in Codex and Claude Code: `hosts` in `/etc`, `config` in `.ssh`, or a link to AgentGuard's policy.
+- GP009 lets you edit source files and templates that only sound secret, such as `src/wallet.ts`, `src/wallet/index.ts` and `.env.local.example`. Wallet data, credential stores, `.env` files, `.ssh` and `.aws` stay protected.
+- The page guard reads and applies a Codex patch by Codex's own rules, over several files and moves. In Claude Code it follows quotes that differ only in style, Windows line ends, UTF-16 pages and the text editor tool's current insert field.
+- The page guard has three seconds for an edit instead of 100 ms, and room for 64 MB of pages instead of 32 files. If it still cannot finish, your GP020 setting (ask, stop or warn) applies to the edit. Before, the edit went through with a notice. A page with a very long unclosed link no longer slows it down.
+- Making or deleting an empty `robots.txt`, `_redirects` or other indexing file counts as a change. A page in a remote Codex environment is reported as not checked, instead of being compared with the file of that name on this machine.
+- When the worker does not answer, a held page edit also says what it removes.
+- After updating in Codex, run the setup command again, start a new session and review `/hooks`.
+
 ## 0.7.20 (2026-12-28)
 
 - Sub-agent limits hold when the worker does not answer. The hook counts the launch in Burn's own store, so launches made at the same moment still stop at the limit. Launch depth, a helper over its token budget and a launch that another agent's message asked for are checked too.
