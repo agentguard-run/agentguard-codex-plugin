@@ -285,14 +285,14 @@ test('Q7: the hooks of a launch wait as long as a cold start may take; an ordina
   const {launchWait} = require('../runtime/client.cjs'), budget = require('../runtime/budget.cjs');
   assert.equal(budget.LAUNCH_MS, 1500);
   assert.ok(budget.LAUNCH_MS < budget.HOST_TIMEOUT_MS - 100);
-  for (const tool of ['Agent', 'Task']) assert.deepEqual(launchWait({toolName: tool}, h.data), {timeoutMs: 1500});
+  for (const tool of ['Agent', 'Task']) assert.deepEqual(launchWait({toolName: tool}, h.data), {launch: true, timeoutMs: 1500});
   fc.assert(fc.property(fc.oneof(fc.constantFrom('Bash', 'Read', 'Write', 'Edit', 'WebFetch', 'mcp__x__agent', 'agent', 'TaskList', 'unknown', ''), fc.string()), tool => {
     fc.pre(!common.SPAWN.has(tool));
     assert.deepEqual(launchWait({toolName: tool}, h.data), {});
   }), {numRuns: 1000});
   // A longer wait set in the policy is kept for a launch too.
   fs.writeFileSync(path.join(h.data, 'policy.json'), JSON.stringify({version: 1, mode: 'enforce', hookBudgetMs: 1800}));
-  assert.deepEqual(launchWait({toolName: 'Agent'}, h.data), {timeoutMs: 1800});
+  assert.deepEqual(launchWait({toolName: 'Agent'}, h.data), {launch: true, timeoutMs: 1800});
   assert.deepEqual(launchWait({}, h.data), {});
 });
 

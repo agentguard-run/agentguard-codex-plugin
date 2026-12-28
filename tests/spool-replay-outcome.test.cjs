@@ -71,7 +71,7 @@ test('G5: replay keeps the recorded outcome through policy changes and isolates 
     {hookReason: 'approval_unchecked:other', commandRuleIds: ['review']},
     {hookReason: 'approval_unchecked:GP020', guardRuleIds: ['GP001']},
     {hookReason: 'command_rule:' + 'x'.repeat(129)},
-    {hookReason: 'approval_unchecked:bad id'}, {hookReason: 'cap:per_session'},
+    {hookReason: 'approval_unchecked:bad id'}, {hookReason: 'cap:per_call'},
     {hookReason: ['tool_denied']}, {hookOutcome: 'block'}, {hookOutcome: false},
     {hookReason: 'tool_denied', gate: 'burn'}, {hookReason: 'ethical_wall', gate: 'receipt'},
     {hookReason: 'tool_denied', hookOutcome: 'allow'}, {},

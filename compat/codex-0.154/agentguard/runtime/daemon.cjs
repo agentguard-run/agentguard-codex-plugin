@@ -110,7 +110,7 @@ async function main() {
         try { fs.unlinkSync(input); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
         // Claim first. Keep session evidence in order, even when the hook
         // has already answered. Skip the decision and all approval handling.
-        if (message?.meta?.gate === 'spend' && Number.isFinite(message.deadlineMs) && message.deadlineMs <= Date.now()) {
+        if (['spend', 'burn'].includes(message?.meta?.gate) && Number.isFinite(message.deadlineMs) && message.deadlineMs <= Date.now()) {
           try { await engine.applyExpiredSpendEvidence(message); } catch { /* Keep draining requests. */ }
           continue;
         }

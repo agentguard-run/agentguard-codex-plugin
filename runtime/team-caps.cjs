@@ -7,7 +7,8 @@
 // Contract: docs/TEAM_CAPS_CONTRACT.md.
 //
 // Only the detached worker constructs this client. Hooks never reach it: they
-// wait on the worker's reply, and the worker answers a gate from the cache in
+// wait on the worker's reply (one that gets none reads the cache through
+// team-caps-status.cjs and changes nothing), and the worker answers a gate from the cache in
 // memory and on disk, never from the network. Every request here has a two
 // second deadline and runs in the background, outside a gate decision. The
 // bodies carry numbers and identifiers only: the license key, the member ID or
@@ -16,7 +17,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const {SCHEMA, KINDS, count, hex64, isoTime, validWindows, validKind, validState, available, reachedAt, readTeamCapsStatus} = require('./team-caps-status.cjs');
+const {SCHEMA, KINDS, count, hex64, isoTime, validWindows, validKind, validState, available, reachedAt, readTeamCapsStatus, teamHolder, windowsAt, nextWindows, decide} = require('./team-caps-status.cjs');
 const RESERVE_ENDPOINT = 'https://agentguard.run/api/team/reserve';
 const RELEASE_ENDPOINT = 'https://agentguard.run/api/team/release';
 const DEADLINE_MS = 2000;
@@ -36,10 +37,6 @@ const STOP_STATUSES = new Set([400, 401, 403, 413]);
 const sha256 = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 const iso = ms => new Date(ms).toISOString();
 
-function windowsAt(now) {
-  const day = iso(now).slice(0, 10);
-  return {day, month: day.slice(0, 7)};
-}
 function emptyKind() {
   return {capped: null, grants: [], overdraft: 0, block: null, remaining: null, window_resets_at: null, reached_until: null, fetched_at: null, probe_at: null, fail_open: false};
 }
@@ -75,15 +72,7 @@ class TeamCapsClient {
     let holder = null;
     try {
       const {policy} = this.readPolicy();
-      const key = require('./license.cjs').configuredKey(policy);
-      const {memberIdFor, TEAM_TIERS} = require('./member-id.cjs');
-      const license = key ? this.licenseReader({data: this.data, sessionId, policy, now}) : null;
-      if (key && license?.paid === true && TEAM_TIERS.test(license.tier ?? '')) {
-        const memberId = memberIdFor(policy, license.tier);
-        const fingerprint = license.seatIdentity?.machineFingerprint;
-        if (memberId) holder = {key, type: 'member', body: {member_id: memberId}};
-        else if (hex64(fingerprint)) holder = {key, type: 'seat', body: {seat_id: sha256(`${key}\0${fingerprint}`)}};
-      }
+      holder = teamHolder({data: this.data, sessionId, policy, now, licenseReader: this.licenseReader});
     } catch { holder = null; }
     this.holders.set(sessionId, {holder, at: now});
     if (this.holders.size > 256) this.holders.delete(this.holders.keys().next().value);
@@ -114,10 +103,8 @@ class TeamCapsClient {
   // UTC day or month changes, the old grants go back and the kinds start over.
   // Returns the release promise, or null when nothing rolled.
   roll(holder, now = this.now()) {
-    const state = this.state, current = windowsAt(now);
-    if (state.windows && state.windows.day === current.day && state.windows.month === current.month) return null;
-    if (state.windows && state.adopted_until && Date.parse(state.adopted_until) > now) return null;
-    if (state.windows && current.day < state.windows.day) return null;
+    const state = this.state, current = nextWindows(state, now);
+    if (!current) return null;
     const dropped = this.dropGrants(now);
     state.windows = current; state.adopted_until = null;
     this.save();
@@ -148,17 +135,17 @@ class TeamCapsClient {
       const state = this.state, now = this.now();
       void this.roll(holder, now)?.catch(() => {});
       if (state.stopped) return {kind, action: 'none', reason: state.stopped.reason};
-      const k = state.kinds[kind];
-      if (k.capped === false) {
+      const k = state.kinds[kind], verdict = decide(k, amount, now);
+      if (verdict === 'none') {
         if (k.probe_at && Date.parse(k.probe_at) <= now) void this.reserveAhead(kind, Math.max(1, amount), sessionId, holder);
         return {kind, action: 'none'};
       }
       const left = available(k), reached = reachedAt(k, now);
       // At the cap: the server has nothing more to grant until the window
       // resets. What this machine still holds is spent first.
-      if (reached && left < amount) return {kind, action: 'block', reason: 'team_cap_reached', windowResetsAt: k.reached_until};
+      if (verdict === 'block') return {kind, action: 'block', reason: 'team_cap_reached', windowResetsAt: k.reached_until};
       if (!reached && (left < amount || (k.block !== null && left - amount < Math.ceil(k.block / 2)))) void this.reserveAhead(kind, Math.max(1, amount), sessionId, holder);
-      if (left >= amount) return {kind, action: 'allow'};
+      if (verdict === 'allow') return {kind, action: 'allow'};
       if (state.unavailable) {
         // The allowance is used up and the endpoint is unavailable: this kind
         // stops gating, recorded once per outage. Local caps stay in force.

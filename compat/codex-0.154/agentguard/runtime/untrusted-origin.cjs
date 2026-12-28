@@ -20,7 +20,7 @@
 // hosts fire UserPromptSubmit for peer messages, sub-agent reports and
 // scheduled tasks too.
 //
-// Only the mark is kept: {tainted, since, originTool, delegationEntryHash},
+// Only the mark is kept: {tainted, since, originTool, delegationEntryHash, promptIds},
 // in the worker's memory and in one small file per session under the data
 // folder. No message, prompt, tool input or output, or transcript text is
 // stored, logged or hashed here. Transcripts are read from their tail, within a
@@ -328,7 +328,10 @@ function codexMarker(current, transcriptPath) {
 // marks the session again.
 const stateFile = (data, sessionId) => path.join(path.resolve(data), STATE_DIRECTORY,
   crypto.createHash('sha256').update(String(sessionId)).digest('hex') + '.json');
-const UNTAINTED = Object.freeze({tainted: false, since: null, originTool: null, delegationEntryHash: null});
+const UNTAINTED = Object.freeze({tainted: false, since: null, originTool: null, delegationEntryHash: null, promptIds: []});
+// The prompts that carried the latest messages, newest first. The transcript may show any of them later, as the owner's.
+const MAX_PROMPTS = 8;
+const promptList = values => (Array.isArray(values) ? values : []).filter((value, index, all) => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value) && all.indexOf(value) === index).slice(0, MAX_PROMPTS);
 const hex64 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null;
 // A file that cannot be read or parsed counts as a mark.
 function readState(data, sessionId) {
@@ -336,23 +339,29 @@ function readState(data, sessionId) {
   try { text = fs.readFileSync(stateFile(data, sessionId), 'utf8'); }
   catch (error) {
     if (['ENOENT', 'ENOTDIR'].includes(error.code)) return UNTAINTED;
-    return {tainted: true, since: null, originTool: null, delegationEntryHash: null};
+    return {...UNTAINTED, tainted: true};
   }
   try {
     const value = JSON.parse(text);
     const since = typeof value.since === 'string' && Number.isFinite(Date.parse(value.since)) ? value.since : null;
     if (value.tainted === false) return {...UNTAINTED, since};
-    return {tainted: true, since, originTool: typeof value.originTool === 'string' ? value.originTool : null, delegationEntryHash: hex64(value.delegationEntryHash)};
-  } catch { return {tainted: true, since: null, originTool: null, delegationEntryHash: null}; }
+    return {tainted: true, since, originTool: typeof value.originTool === 'string' ? value.originTool : null, delegationEntryHash: hex64(value.delegationEntryHash), promptIds: promptList(value.promptIds), ...(hex64(value.requester) ? {requester: value.requester} : {})};
+  } catch { return {...UNTAINTED, tainted: true}; }
 }
 function writeState(data, sessionId, state) {
   const file = stateFile(data, sessionId);
   fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
   const value = {tainted: state.tainted === true, since: state.since ?? null, originTool: state.tainted ? state.originTool ?? null : null,
-    delegationEntryHash: state.tainted ? state.delegationEntryHash ?? null : null};
+    delegationEntryHash: state.tainted ? state.delegationEntryHash ?? null : null, ...(state.tainted && state.promptIds?.length ? {promptIds: promptList(state.promptIds)} : {}),
+    // Until the worker has signed the mark's own row, which carries it.
+    ...(state.tainted && !state.delegationEntryHash && hex64(state.requester) ? {requester: state.requester} : {})};
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   try { fs.writeFileSync(temporary, JSON.stringify(value) + '\n', {flag: 'wx', mode: 0o600}); fs.renameSync(temporary, file); }
   finally { try { fs.unlinkSync(temporary); } catch { /* Renamed or never written. */ } }
+}
+// Changes when the file does. A hook that answered without the worker writes a mark too, so the worker looks.
+function stateStamp(data, sessionId) {
+  try { const stat = fs.statSync(stateFile(data, sessionId)); return `${stat.ino}:${stat.mtimeMs}`; } catch { return null; }
 }
 // Evidence of a message arriving now: a matching prompt, an inbound tool or
 // file that ran, a marker in a result.
@@ -361,7 +370,7 @@ const fresh = evidence => ['promptMatch', 'inbound', 'inboundPath', 'marker'].so
 // or null. Evidence older than the last change is spent. A human entry clears
 // only when it is newer than the mark and is not the prompt that carried a
 // marker.
-function change(state, evidence, markerPromptId = null) {
+function change(state, evidence) {
   if (!evidence) return null;
   const since = state.since ? Date.parse(state.since) : null;
   const newer = at => since === null || (Number.isFinite(at) && at > since);
@@ -371,9 +380,11 @@ function change(state, evidence, markerPromptId = null) {
     if (evidence.transcriptKind === 'peer' && newer(evidence.transcriptAt)) return 'taint';
     return null;
   }
+  // Another message came in as a prompt: that prompt is not the owner's word either.
+  if (evidence.promptMatch && evidence.promptId && !(state.promptIds ?? []).includes(evidence.promptId)) return 'renew';
   if (fresh(evidence)) return null;
   if (evidence.transcriptKind === 'human' && since !== null && Number.isFinite(evidence.transcriptAt) && evidence.transcriptAt > since
-    && (evidence.transcriptPromptId === null || evidence.transcriptPromptId === undefined || evidence.transcriptPromptId !== markerPromptId)) return 'clear';
+    && (evidence.transcriptPromptId === null || evidence.transcriptPromptId === undefined || !(state.promptIds ?? []).includes(evidence.transcriptPromptId))) return 'clear';
   return null;
 }
 
@@ -445,7 +456,16 @@ async function promptHook(text, options = {}) {
   }
   const meta = {schema: 'agentguard.codex.v1', host: hostContext().host, requestId: crypto.randomUUID(), gate: 'prompt', toolName: PROMPT_TOOL,
     toolUseId: crypto.randomUUID(), sessionId, startedAt: new Date().toISOString(), originEvidence: evidence};
-  const reply = await (options.request ?? require('./client.cjs').request)({meta}, options.data ? {data: options.data} : {});
+  let reply;
+  try { reply = await (options.request ?? require('./client.cjs').request)({meta}, options.data ? {data: options.data} : {}); }
+  catch (error) {
+    // The worker did not answer and never sees this prompt again: the hook writes the mark itself. It never clears one.
+    const data = options.data ?? locations().data;
+    const state = readState(data, sessionId), step = change(state, evidence);
+    if (!['taint', 'renew'].includes(step)) throw error;
+    writeState(data, sessionId, {...(step === 'renew' ? state : {originTool: evidence.promptMatch ? PROMPT_TOOL : PEER_TOOL, requester: evidence.peer}), tainted: true, since: new Date().toISOString(), promptIds: promptList([evidence.promptId, ...(step === 'renew' ? state.promptIds : [])])});
+    return 'tainted';
+  }
   return typeof reply?.origin === 'string' ? reply.origin : 'unchanged';
 }
 
@@ -478,8 +498,8 @@ function hookEvidence(raw, gate, toolName, {data, host, config}) {
   return Object.keys(evidence).length ? evidence : null;
 }
 
-module.exports = {CATEGORIES, ACTIONS, FIELDS, DEFAULTS, REASON, SEND_REASON, ORIGIN, PROMPT_TOOL, PEER_TOOL, TRANSCRIPT_TOOL,
+module.exports = {promptList, CATEGORIES, ACTIONS, FIELDS, DEFAULTS, REASON, SEND_REASON, ORIGIN, PROMPT_TOOL, PEER_TOOL, TRANSCRIPT_TOOL,
   ASK_TEXT, BLOCK_TEXT, CODEX_BLOCK_LEAD, SEND_TEXT, STATE_DIRECTORY, TAIL_BYTES,
   describeOriginTool, originCauseSentence, originAskText, originCodexBlockText, originClaudeBlockText,
   validate, merge, settings, cleanEvidence, countMarked, clearFiles, inboundTool, peerSendTool, markerMatch, frameSender, textEvidence, inboundPath, senderLabel, sendShape, matched,
-  tailLines, claudeOrigin, codexMarker, stateFile, readState, writeState, change, promptHook, hookEvidence};
+  tailLines, claudeOrigin, codexMarker, stateFile, stateStamp, readState, writeState, change, promptHook, hookEvidence};

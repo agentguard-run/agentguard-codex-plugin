@@ -14,7 +14,7 @@ test('G4: one deadline includes process time and caps every wait, even at the bo
   const next = n => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 5) % n;
   for (let i = 0; i < 1600; i++) {
     const gate = ['burn', 'spend', 'receipt'][next(3)], start = 1800000000000 + next(1000000);
-    const usable = gate === 'spend' ? 10000 : 1900;
+    const usable = {spend: 10000, burn: 5500, receipt: 1900}[gate];
     const elapsed = i < 3 ? usable + i - 1 : next(12000);
     const budget = [next(7000), coldBudget(gate), 1500, normalizeBudget(next(4000), gate)][next(4)];
     const deadline = hookDeadline(gate, start, start + elapsed, budget);
@@ -41,7 +41,7 @@ test('G4: stored 250 is unset only for spend and shorter valid waits are kept', 
 });
 
 test('G4: both host files match every tool hook limit, including failure receipts', () => {
-  assert.deepEqual(HOST_LIMIT_MS, {burn: 2000, spend: 15000, receipt: 2000});
+  assert.deepEqual(HOST_LIMIT_MS, {burn: 15000, spend: 15000, receipt: 2000});
   for (const file of ['hooks', 'codex-hooks']) {
     const {hooks} = require('../hooks/' + file + '.json');
     const seen = [];

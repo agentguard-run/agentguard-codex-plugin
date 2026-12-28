@@ -11,10 +11,10 @@ const burn = require('./dependencies.cjs').loadDependency('@agentguard-run/burn'
 const { OwnedLogStore } = require('./owned-log.cjs');
 const {readSessionLicense} = require('./license.cjs');
 const {guardResult, RULES} = require('./guard-pack.cjs');
-const {localDecision, failureGuard, askRuleLead, overrideRefusal, guardReasons, scanReasons, builtInExplanation} = require('./local-decision.cjs');
+const {localDecision, failureGuard, askRuleLead, overrideRefusal, guardReasons, scanReasons, builtInExplanation, callActor, activeCaps, teamCapText} = require('./local-decision.cjs');
 const {policyState, policyMode} = require('./policy-state.cjs');
 const {notifyStop} = require('./notify-stop.cjs');
-const { locations, allow, deny, stopDeny, SPAWN, hostContext, runBurnHook, matchingExternalBurn, outcomeFlow, identifier, OWNER_FALLBACK, ownerCommandPrefix, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors } = require('./common.cjs');
+const { QUEUE_FORMAT, locations, allow, deny, stopDeny, SPAWN, hostContext, matchingExternalBurn, outcomeFlow, identifier, OWNER_FALLBACK, ownerCommandPrefix, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors } = require('./common.cjs');
 // Reading a session for Burn (its tokens, its sub-agents, Burn's pace notes) costs time in proportion to the
 // session. Burn normally waits 250 ms for a running worker. A session whose reading takes longer than
 // SLOW_READ_MS, or one this worker has not read yet whose transcripts are larger than SLOW_SESSION_BYTES, is read
@@ -42,28 +42,35 @@ function requestParts(message) {
   // meta. Either way they leave meta before anything is signed.
   const beside = message.working && typeof message.working === 'object' && !Array.isArray(message.working) ? message.working : {};
   const carried = Object.fromEntries(TRANSIENT.map(key => [key, Object.hasOwn(beside, key) ? beside[key] : meta[key]]));
-  const transient = {categories: carried.actionCategories, evidence: origin.cleanEvidence(carried.originEvidence), model: carried.observedModel};
+  const transient = {categories: carried.actionCategories, evidence: origin.cleanEvidence(carried.originEvidence), model: carried.observedModel, endsAt: message.hookRecords === true && Number.isFinite(message.deadlineMs) ? message.deadlineMs : Infinity};
   for (const key of TRANSIENT) delete meta[key];
   return {meta, transient};
 }
 function withoutTransient(meta) {
   const copy = {...meta};
   for (const key of TRANSIENT) delete copy[key];
-  delete copy.hookOutcome;
-  delete copy.hookReason;
-  delete copy.hookMode;
-  delete copy.hookRules;
-  delete copy.hookCategories;
+  // What a hook's queued row says beside the call. The record's readers refuse a field they do not know.
+  for (const key of ['hookOutcome', 'hookReason', 'hookMode', 'hookRules', 'hookCategories', 'hookCharge', 'hookBurnReceipt', 'format']) delete copy[key];
   return copy;
 }
 
+// The hook has answered this call itself by now, and queued what it answered: this worker counts, charges and signs nothing.
+// The reply says so. A hook that opens it a moment too late still answers by itself, never by an empty answer. A hook from
+// before 0.7.20 records no price for a call it let run, so the worker finishes its calls as before.
+const answered = transient => transient.endsAt <= Date.now();
+const noAnswer = () => ({transportError: 'worker_timeout'});
+const LAUNCH_QUESTION = /^(?:burn_stop|launch_limits|max_depth|helper_model|untrusted_origin)$/;
 // Only the evidence the hook saved can support its refusal. Do not apply a
 // later policy or look for an approval while recovering a past decision.
 function validDenial(row) {
   const reason = row.hookReason;
-  if (row.gate !== 'spend' || typeof reason !== 'string' || reason.length > 'approval_unchecked:'.length + 128) return false;
-  if (!identifier(row.sessionId, null) || !identifier(row.toolUseId, null)) return false;
-  if (!identifier(row.toolName, null) || SPAWN.has(row.toolName)) return false;
+  if (typeof reason !== 'string' || reason.length > 'approval_unchecked:'.length + 128) return false;
+  if ([row.sessionId, row.toolUseId, row.toolName].some(value => !identifier(value, null)) || !governs(row)) return false;
+  if (row.gate === 'burn') {
+    return ['burn_stop', 'team_cap_reached', origin.REASON].includes(reason) || LAUNCH_QUESTION.test(reason.replace(/^approval_unchecked:/, '')) && reason.startsWith('approval_unchecked:')
+      || reason === 'guard_pack' && RULES.some(rule => row.guardRuleIds?.includes(rule.id));
+  }
+  if (['cap:per_session', 'team_cap_reached', 'approval_unchecked:spending_cap', 'approval_unchecked:team_cap', 'approval_unchecked:' + origin.SEND_REASON].includes(reason)) return true;
   if (['tool_not_allowlisted', 'tool_denied', 'ethical_wall', 'capability_tier_exceeded', 'spend_or_capability_policy_blocked', origin.REASON, 'approval_unchecked:' + origin.REASON].includes(reason)) return true;
   const hasGuard = id => Array.isArray(row.guardRuleIds) && row.guardRuleIds.includes(id);
   if (reason === 'guard_pack') return RULES.some(rule => hasGuard(rule.id));
@@ -75,6 +82,10 @@ function validDenial(row) {
     (Array.isArray(row.commandRuleIds) && row.commandRuleIds.includes(match[2]));
 }
 
+// A row a later version of the hook wrote waits for a worker of that version.
+function newerFormat(line) {
+  try { return JSON.parse(line).format > QUEUE_FORMAT; } catch { return false; }
+}
 // Errors the ledger itself raised (a full disk, a closed or changed log), as opposed to a row that cannot be recorded.
 const ledgerErrors = new WeakSet();
 function rejectLine(spool, line) {
@@ -95,10 +106,17 @@ function rejectLine(spool, line) {
     writePrivate(file, bytes.subarray(-limit));
   } catch { /* Continue with the next row. */ }
 }
-const durations = { per_minute: 60000, per_hour: 3600000, per_day: 86400000, per_month: 2592000000 };
-const startWindow = (window, now = Date.now()) => Math.floor(now / durations[window]) * durations[window];
 const offline = async () => { throw new Error('offline_license_refresh_required'); };
-const basePolicy = { id: 'agentguard-codex', name: 'AgentGuard tool policy', scope: { tenantId: 'local' }, version: 1, mode: 'enforce', caps: [] };
+const {basePolicy} = require('./launch-review.cjs');
+const {chargeWindows, startWindow} = require('./limit-fallback.cjs');
+// What the hook saved with a priced question: the price, who was charged and the windows, as they were when it asked.
+function savedCharge(row) {
+  const {cents, actor, windows} = row.hookCharge ?? {}, text = value => typeof value === 'string' && value.length > 0;
+  if (!Number.isSafeInteger(cents) || cents <= 0 || !Array.isArray(windows) || actor?.sessionId !== row.sessionId) return null;
+  const who = Object.fromEntries(['tenantId', 'sessionId', 'agentId', 'taskId', 'provider'].filter(key => text(actor[key])).map(key => [key, actor[key]]));
+  return {cents, actor: who, windows: windows.filter(value => text(value?.scopeKey) && ['per_minute', 'per_hour', 'per_day', 'per_month'].includes(value.window) && Number.isSafeInteger(value.windowStart))
+    .map(({scopeKey, window, windowStart}) => ({scopeKey, window, windowStart}))};
+}
 const callKey = meta => JSON.stringify([meta.sessionId, meta.toolUseId]);
 const governs = meta => meta.gate === 'spend' ? !SPAWN.has(meta.toolName) : meta.gate === 'burn' && SPAWN.has(meta.toolName);
 const CHARGE_FOLD = 2048;
@@ -106,12 +124,7 @@ const burnHome = () => process.env.AGENTGUARD_HOME || path.join(os.homedir(), '.
 // Burn has no policy override parameter. Its gateway and hook helpers read the
 // loadPolicy export of Burn's policy module (policy.js in 0.3.x) at call time,
 // so the engine adapts that one writable export for the length of a call.
-function burnPolicyModule() {
-  return Object.values(require.cache).find(module => {
-    const descriptor = Object.getOwnPropertyDescriptor(module.exports ?? {}, 'loadPolicy');
-    return descriptor?.writable === true && descriptor.value === burn.loadPolicy;
-  });
-}
+const {invokeBurn} = require('./burn-call.cjs');
 
 const {validatePolicy} = require('./policy-schema.cjs');
 const crossAnchor = require('./cross-anchor.cjs');
@@ -147,10 +160,10 @@ class Engine {
     this.origins = new Map();
     // Per session: the keyed digest of the agent that last messaged it, and the
     // prompt that carried a marker. Memory only.
-    this.lastPeers = new Map(); this.markerPrompts = new Map();
+    this.lastPeers = new Map(); this.originStamps = new Map(); this.unsignedMarks = new Map();
     // The team's shared caps client, attached by the worker. Its events wait
     // here and are signed inside the next request, so appends never race.
-    this.teamCaps = null; this.teamCapsEvents = [];
+    this.teamCaps = null; this.teamCapsEvents = []; this.teamDebits = [];
     // Every signed row goes through this one queue (see append), so two
     // callers can never sign the same sequence.
     this.appendQueue = Promise.resolve();
@@ -164,6 +177,7 @@ class Engine {
   attachTeamCaps(client) {
     this.teamCaps = client;
     client.onEvent = event => { this.teamCapsEvents.push(event); if (this.teamCapsEvents.length > 64) this.teamCapsEvents.shift(); };
+    for (const [cents, sessionId] of this.teamDebits.splice(0)) client.debit('usd_cents', cents, sessionId);
   }
   // One signed row per Team caps event: an outage that made a kind fail open,
   // the first grant after it, the cap reached, or caps that changed. Counts,
@@ -201,10 +215,6 @@ class Engine {
     if (team.block && !decision.reasons.includes('team_cap_reached')) { decision.reasons.push('team_cap_reached'); if (decision.action === 'allow') decision.action = 'shadow'; }
     if (team.failOpen.length) decision.reasons.push('team_caps_unavailable');
   }
-  teamCapText(team) {
-    const what = team.kind === 'usd_cents' ? 'priced tool calls' : 'tokens';
-    return `AgentGuard: the team's shared cap on ${what} is reached${team.windowResetsAt ? ` until ${team.windowResetsAt}` : ''}. The owner sets it in the dashboard.`;
-  }
   // Session charges are folded per session so a long session cannot grow the
   // worker without bound or slow every later cap check.
   addCharge(actor, cents) {
@@ -222,8 +232,12 @@ class Engine {
   // Requests from other agents. A session's mark lives in memory and in one
   // small file, read back once after a worker restart.
   originState(sessionId) {
+    const stamp = origin.stateStamp(this.loc.data, sessionId);
     let state = this.origins.get(sessionId);
-    if (!state) { state = origin.readState(this.loc.data, sessionId); this.origins.set(sessionId, state); }
+    // Memory first, unless the file changed since this worker last read or wrote it.
+    if (!state || stamp !== null && stamp !== this.originStamps.get(sessionId)) {
+      state = origin.readState(this.loc.data, sessionId); this.origins.set(sessionId, state); this.originStamps.set(sessionId, stamp);
+    }
     return state;
   }
   // What every decision row written while the session is marked carries.
@@ -254,17 +268,31 @@ class Engine {
   // The mark starts with one signed, chained delegation row: what brought the
   // message in, a keyed digest of the requester when one is known, and the
   // session and agent it reached. No message content.
-  async taint(meta, originTool, requester) {
+  async taint(meta, originTool, requester, promptId) {
+    const before = this.originState(meta.sessionId);
     const row = this.basic({toolName: 'delegation', sessionId: meta.sessionId, toolUseId: crypto.randomUUID(), gate: 'control',
       ...(meta.agentId ? {agentId: meta.agentId} : {})}, 'allow', 'delegation');
     row.plugin = {...row.plugin, event: 'delegation', originTool, requester: typeof requester === 'string' && /^[a-f0-9]{64}$/.test(requester) ? requester : null, agentId: row.actor.agentId};
     let delegationEntryHash = null;
     try { delegationEntryHash = (await this.appendSigned(row)).entryHash; }
     catch { this.keepAside(row); }
-    const state = {tainted: true, since: row.timestamp, originTool, delegationEntryHash};
-    // Memory first: a file that cannot be written still marks the session here.
+    // Signing takes a moment. A clear in that time stands, and so does what a hook added for another message.
+    const now = this.originState(meta.sessionId);
+    if (!now.tainted && (before.tainted || now.since !== before.since)) return now;
+    const state = this.keepMark(meta, {...(now.tainted ? now : {tainted: true, since: row.timestamp, originTool}), delegationEntryHash, promptIds: origin.promptList([promptId, ...(now.promptIds ?? [])])});
+    if (!delegationEntryHash) this.unsignedMarks.set(meta.sessionId, state.since);
+    return state;
+  }
+  // A hook that answered alone wrote the mark. Its row is signed when this worker first reads it; a refused row is tried once.
+  async signMark({sessionId}) {
+    const state = this.originState(sessionId);
+    if (!state.tainted || state.delegationEntryHash || !state.since || !state.originTool || this.unsignedMarks.get(sessionId) === state.since) return;
+    await this.taint({sessionId}, state.originTool, state.requester);
+  }
+  // Memory first: a file that cannot be written still marks the session here.
+  keepMark(meta, state) {
     this.origins.set(meta.sessionId, state);
-    try { origin.writeState(this.loc.data, meta.sessionId, state); } catch { /* Kept in this worker's memory. */ }
+    try { origin.writeState(this.loc.data, meta.sessionId, state); this.originStamps.set(meta.sessionId, origin.stateStamp(this.loc.data, meta.sessionId)); } catch { /* Kept in this worker's memory. */ }
     return state;
   }
   // The owner is back: their own prompt, their approval of a held call, or
@@ -274,7 +302,7 @@ class Engine {
   async clearTaint(meta, clearedBy) {
     const state = {tainted: false, since: new Date().toISOString(), originTool: null, delegationEntryHash: null};
     try { origin.writeState(this.loc.data, meta.sessionId, state); } catch { return false; }
-    this.origins.set(meta.sessionId, state); this.markerPrompts.delete(meta.sessionId);
+    this.origins.set(meta.sessionId, state); this.originStamps.set(meta.sessionId, origin.stateStamp(this.loc.data, meta.sessionId));
     const row = this.basic({toolName: 'origin_cleared', sessionId: meta.sessionId, toolUseId: crypto.randomUUID(), gate: 'control'}, 'allow', 'origin_cleared');
     row.plugin = {...row.plugin, event: 'origin_cleared', clearedBy};
     try { await this.append(row); } catch { this.keepAside(row); }
@@ -287,13 +315,13 @@ class Engine {
     try {
       if (origin.settings(config).action === 'off') return null;
       if (evidence.peer) { this.lastPeers.set(meta.sessionId, evidence.peer); if (this.lastPeers.size > 4096) this.lastPeers.delete(this.lastPeers.keys().next().value); }
-      const step = origin.change(this.originState(meta.sessionId), evidence, this.markerPrompts.get(meta.sessionId) ?? null);
+      const step = origin.change(this.originState(meta.sessionId), evidence);
       if (step === 'taint') {
         const tool = evidence.promptMatch ? origin.PROMPT_TOOL : evidence.inbound || evidence.inboundPath || evidence.marker ? meta.toolName
           : evidence.transcriptKind === 'peer' ? origin.PEER_TOOL : origin.TRANSCRIPT_TOOL;
-        await this.taint(meta, tool, evidence.requester ?? evidence.peer ?? null);
-        if (evidence.promptMatch && evidence.promptId) this.markerPrompts.set(meta.sessionId, evidence.promptId);
-      } else if (step === 'clear') await this.clearTaint(meta, 'human_prompt');
+        await this.taint(meta, tool, evidence.requester ?? evidence.peer ?? null, evidence.promptMatch ? evidence.promptId : undefined);
+      } else if (step === 'renew') { const state = this.originState(meta.sessionId); this.keepMark(meta, {...state, since: new Date().toISOString(), promptIds: origin.promptList([evidence.promptId, ...state.promptIds])}); }
+      else if (step === 'clear') await this.clearTaint(meta, 'human_prompt');
       return step;
     } catch { return null; }
   }
@@ -390,14 +418,15 @@ class Engine {
       this.tally.observe(decision);
       crossAnchor.remember(this.lastAnchored, decision);
       if (!meta) continue;
+      // A call the hook let run on its own is recorded as fail_open, with its price.
+      if (['decision', 'fail_open'].includes(meta.event) && meta.gate === 'spend' && decision.action !== 'block' && meta.chargedCents) {
+        this.addCharge(decision.actor, meta.chargedCents);
+        for (const window of meta.chargedWindows ?? []) if (window.windowStart === startWindow(window.window)) await this.spendStore.incrementWindowSpend(window.scopeKey, window.window, meta.chargedCents);
+      }
       if (meta.event === 'decision') {
-        if (meta.gate === 'spend' && decision.action !== 'block' && meta.chargedCents) this.addCharge(decision.actor, meta.chargedCents);
         this.completed.set(`${meta.gate}:${callKey(meta)}`, decision);
         // A launch held for the person's answer runs if they say yes, so its outcome links here.
         if (decision.action !== 'block' || meta.asked === true) this.pending.set(callKey(meta), decision);
-        for (const window of decision.action === 'block' ? [] : meta.chargedWindows ?? []) {
-          if (window.windowStart === startWindow(window.window)) await this.spendStore.incrementWindowSpend(window.scopeKey, window.window, meta.chargedCents ?? 0);
-        }
       } else if (meta.event === 'fail_open' || meta.event === 'fail_closed') this.rememberRecovered(decision);
       else if (meta.event === 'outcome') this.pending.delete(callKey(meta));
     }
@@ -762,29 +791,7 @@ class Engine {
     return done;
   }
   // One run of Burn for a call, with Burn's policy read adapted to this plugin's mode and its stderr watched.
-  invokeBurn(meta, transcriptPath, mode, options) {
-    let decision, output, observationFailed = false;
-    const original = this.gateway.beforeSpawn;
-    // Burn's synchronous gateway reads its policy through loadPolicy before
-    // reserving or signing. Adapting that one read for this call keeps Burn's
-    // real home, ledger and receipt semantics without rewriting the policy
-    // file: shadow is forced while this plugin is in shadow, and Burn's
-    // once-per-home notice about missing fields stays off stderr, where any
-    // write here means a failed observation.
-    const policyModule = burnPolicyModule();
-    if (mode === 'shadow' && !policyModule) throw new Error('burn_policy_adapter_unavailable');
-    const loadPolicy = policyModule?.exports.loadPolicy;
-    this.gateway.beforeSpawn = (...args) => { decision = original.apply(this.gateway, args); return decision; };
-    if (policyModule) policyModule.exports.loadPolicy = (home, loadOptions) => {
-      const policy = loadPolicy(home, {...loadOptions, notice: false});
-      return mode === 'shadow' ? {...policy, mode: 'shadow'} : policy;
-    };
-    const stderrWrite = process.stderr.write;
-    process.stderr.write = () => { observationFailed = true; return true; };
-    try { output = runBurnHook(burn, this.gateway, meta, transcriptPath, options); }
-    finally { this.gateway.beforeSpawn = original; process.stderr.write = stderrWrite; if (policyModule) policyModule.exports.loadPolicy = loadPolicy; }
-    return {decision, output, observationFailed};
-  }
+  invokeBurn(meta, transcriptPath, mode, options) { return invokeBurn(burn, this.gateway, meta, transcriptPath, mode, options); }
   scheduleReads() {
     if (this.readTimer || !this.sessionReads) return;
     let soonest = Infinity;
@@ -851,7 +858,7 @@ class Engine {
   rememberRecovered(decision) {
     const meta = decision.plugin, call = callKey(meta), key = `${meta.gate}:${call}`;
     this.failures.add(key);
-    if ((meta.event === 'fail_open' || meta.reasonCode === 'deferred_ask') && !this.completed.has(key) && governs(meta)) {
+    if ((meta.event === 'fail_open' && !this.completed.has(key) || meta.reasonCode === 'deferred_ask' && (this.completed.get(key)?.action ?? 'block') === 'block') && governs(meta)) {
       this.pending.set(call, decision);
       this.completed.set(key, decision);
     }
@@ -868,11 +875,15 @@ class Engine {
     }
     const denied = row.hookOutcome === 'deny' && validDenial(row);
     // The person was asked in the host's own prompt. The host does not say what they answered; the receipt shows whether it ran.
-    const asked = row.hookOutcome === 'ask' && row.gate === 'spend' && /^approval_asked:[A-Za-z0-9_./:@-]{1,128}$/.test(row.hookReason ?? '');
+    const question = row.hookOutcome === 'ask' ? /^approval_asked:([A-Za-z0-9_./:@-]{1,128})$/.exec(row.hookReason ?? '')?.[1] : undefined;
+    const asked = question !== undefined && governs(meta) && (meta.gate === 'spend' || LAUNCH_QUESTION.test(question)), launch = meta.gate === 'burn';
     const mismatch = !denied && !asked && (row.hookOutcome !== 'allow' || Object.hasOwn(row, 'hookReason'));
     const key = `${meta.gate}:${callKey(meta)}`;
     if (this.failures.has(key) || asked && this.completed.get(key)?.plugin.reasonCode === 'deferred_ask') return;
-    const decision = this.basic(meta, denied ? 'block' : 'allow', denied ? 'deferred_fail_closed' : asked ? 'deferred_ask' : 'deferred_fail_open');
+    // A worker that finished this call late may have a denial on record. The hook had asked, so the person's answer counts.
+    const late = this.completed.get(key), price = !denied && !mismatch && !launch && (!late || late.action === 'block') ? savedCharge(row) : null;
+    // A launch the person was asked about is held until they answer, as the worker records it.
+    const decision = this.basic(meta, denied || asked && launch ? 'block' : 'allow', denied ? 'deferred_fail_closed' : asked ? 'deferred_ask' : 'deferred_fail_open');
     decision.plugin.event = denied ? 'fail_closed' : asked ? 'decision' : 'fail_open';
     // The mode the hook answered in. Only enforce refuses; a row that does not say gets the current mode.
     if (!denied) {
@@ -881,18 +892,33 @@ class Engine {
     }
     if (denied || asked) decision.reasons.push(row.hookReason);
     // The same mark the worker puts on a call it asked the person about: an open question, not a plain allow.
-    if (asked) decision.plugin.approvalRuleId = row.hookReason.slice('approval_asked:'.length);
+    if (asked && launch) decision.plugin.asked = true; else if (asked) decision.plugin.approvalRuleId = question;
+    if (launch && identifier(row.hookBurnReceipt, null)) decision.plugin.burnReceiptId = row.hookBurnReceipt;
+    if (price) { decision.actor = price.actor; Object.assign(decision.plugin, {unitCostCents: price.cents, chargedCents: price.cents, chargedWindows: price.windows}); }
     // The link to the message that marked the session: with it, the person's yes clears the mark as usual.
-    if ((denied || asked) && Array.isArray(row.hookCategories)) Object.assign(decision.plugin, this.originFields(meta.sessionId), {originCategories: origin.CATEGORIES.filter(name => row.hookCategories.includes(name))});
+    if ((denied || asked) && Array.isArray(row.hookCategories)) {
+      await this.signMark(meta);
+      Object.assign(decision.plugin, this.originFields(meta.sessionId), {originCategories: origin.CATEGORIES.filter(name => row.hookCategories.includes(name))});
+    }
     if (mismatch) decision.reasons.push('hook_outcome_mismatch');
     // List the scan matches as the hook's policy had them. Only the hook chose the outcome.
     const guard = guardResult(meta.guardRuleIds ?? [], {rules: row.hookRules ?? {}}, denied || asked ? 'enforce' : 'shadow', meta.guardScanReason === 'guard_branch_unknown' ? ['GP003', 'GP004'] : []);
     if (guard.matches.length) { decision.plugin.guardPack = guard.matches; decision.plugin.guardPackMessage = guard.message; }
     await this.append(decision);
     this.rememberRecovered(decision);
+    if (price) await this.charge(price, meta.sessionId);
+  }
+  async charge({actor, cents, windows}, sessionId) {
+    this.addCharge(actor, cents);
+    for (const window of windows) if (window.windowStart === startWindow(window.window)) await this.spendStore.incrementWindowSpend(window.scopeKey, window.window, cents);
+    // Replay also runs before the team's caps are attached.
+    if (this.teamCaps) this.teamCaps.debit('usd_cents', cents, sessionId); else this.teamDebits.push([cents, sessionId]);
   }
   async drainSpool() {
-    for (const file of [this.loc.spool, this.loc.outcomes, this.loc.answers]) await this.drainQueue(file);
+    for (const file of [this.loc.spool, this.loc.outcomes, this.loc.answers, this.loc.limits]) {
+      // A queue that cannot be read waits for the next request. It never decides this one.
+      try { await this.drainQueue(file); } catch (error) { if (ledgerErrors.has(error)) throw error; }
+    }
   }
   async drainQueue(file) {
     const batch = file + '.recovering';
@@ -904,6 +930,7 @@ class Engine {
     const text = fs.readFileSync(batch, 'utf8');
     for (const line of text.split('\n')) {
       if (!line) continue;
+      if (newerFormat(line)) { fs.appendFileSync(file, line + '\n', {mode: 0o600}); continue; }
       try { await this.replayLine(line); }
       catch (error) {
         // Nothing is wrong with the row when the ledger cannot be written: the whole batch stays for the
@@ -925,6 +952,7 @@ class Engine {
     this.lastRequestAt = Date.now();
     const {meta, transient} = requestParts(message);
     // A prompt only marks or clears the session; it never writes a failure row.
+    try { await this.signMark(meta); } catch { /* The mark itself still holds. */ }
     if (meta.gate === 'prompt') return this.prompt(meta, transient.evidence);
     try {
       await this.drainSpool();
@@ -957,6 +985,7 @@ class Engine {
       // when the ledger append that followed it failed; the row is kept aside.
       const computed = this.computedBlocks.get(`${meta.gate}:${callKey(meta)}`);
       if (computed) { this.computedBlocks.delete(`${meta.gate}:${callKey(meta)}`); this.keepAside(computed.decision); return {output: this.decorate(computed.output, computed.license), warning: true, cause: 'ledger_append_failed'}; }
+      if (answered(transient)) return noAnswer();
       return await this.failure(meta, 'policy_or_runtime_error');
     }
   }
@@ -978,8 +1007,9 @@ class Engine {
     // A launch while the team's shared token cap is reached is refused like an
     // org cap: in enforce it stops here; in shadow the mirror records it.
     const team = SPAWN.has(meta.toolName) ? await this.teamGate(meta, 0) : {block: false, failOpen: []};
+    if (SPAWN.has(meta.toolName) && answered(transient)) return noAnswer();
     const stop = guard.stop ? {reasonCode: 'guard_pack', message: guard.message, ids: guard.matches.filter(rule => rule.action === 'stop').map(rule => rule.id)}
-      : team.block && mode === 'enforce' ? {reasonCode: 'team_cap_reached', message: this.teamCapText(team), ids: ['team_cap_reached']} : null;
+      : team.block && mode === 'enforce' ? {reasonCode: 'team_cap_reached', message: teamCapText(team), ids: ['team_cap_reached']} : null;
     if (stop) {
       const blocked = this.basic(meta, 'block', stop.reasonCode); blocked.reasons = [stop.message];
       if (guard.matches.length) { blocked.plugin.guardPack = guard.matches; blocked.plugin.guardPackMessage = guard.message; }
@@ -1027,7 +1057,10 @@ class Engine {
     // Read before the answer: every call of an ordinary session, and every launch. For a launch in a slow
     // session Burn's notes are left to the next read after an answer; its counts are read here, fresh.
     const readStarted = performance.now();
+    if (SPAWN.has(meta.toolName) && answered(transient)) return noAnswer();
     const {decision, output, observationFailed} = this.invokeBurn(meta, transcriptPath, mode, slow ? {advisory: false} : {});
+    // Burn may have waited for its lock.
+    if (SPAWN.has(meta.toolName) && answered(transient)) return noAnswer();
     if (meta.host === 'claude-code' && transcriptPath) { const state = this.readState(meta.sessionId); if (!slow) { state.lastMs = performance.now() - readStarted; state.lastEnd = Date.now(); } }
     if (decision?.failedClosed || observationFailed) throw new Error('burn_internal_error');
     // The tokens Burn just read for this session draw on the team's shared cap.
@@ -1062,34 +1095,8 @@ class Engine {
   }
   async launchAdmission(meta, config, mode, mirror, output, sessionTokens) {
     if (!SPAWN.has(meta.toolName)) return {output};
-    const session = config.sessions?.[meta.sessionId] ?? {};
-    const limits = [config.max_depth, session.max_depth].filter(value => value != null);
-    const maxDepth = limits.length ? Math.min(...limits) : null;
-    const launch = {...(meta.launch ?? {depth: null, source: 'unavailable', callerId: null}), maxDepth,
-      depthDecision: maxDepth === null ? 'off' : meta.launch?.depth == null ? 'lineage_unavailable' : meta.launch.depth > maxDepth ? 'over_limit' : 'within_limit',
-      modelDecision: 'off', toModel: null, tokenBudget: null, sessionTokens};
+    const {launch, routed, routing, reasons} = await require('./launch-review.cjs').reviewLaunch({meta, config, mode, sessionTokens, store: this.spendStore});
     mirror.plugin.launch = launch;
-    const routing = session.helper_models ?? config.helper_models;
-    let routed;
-    if (routing?.enabled && !meta.launch?.resumed) {
-      if (sdk.HELPER_MODEL_ROUTING_VERSION !== 1) throw new Error('helper_routing_sdk_unavailable');
-      routed = await sdk.evaluatePolicy({...basePolicy, mode, requiredCapability: 'read_only',
-        helperModelRouting: {enabled: true, tokenBudget: routing.token_budget, helperTypes: routing.helper_types, keepTypes: [...new Set([...(config.helper_models?.keep_types ?? []), ...(routing.keep_types ?? [])])], downgradeTo: routing.model}},
-      {scope: mirror.actor, provider: meta.host === 'claude-code' ? 'anthropic' : 'openai', model: meta.launch?.fromModel ?? 'inherit',
-        inputTokens: 0, outputTokens: 0, capabilityClaim: 'read_only',
-        helperLaunch: {kind: 'helper', agentType: meta.launch?.agentType ?? '', sessionTokens}}, this.spendStore);
-      launch.tokenBudget = routing.token_budget;
-      launch.modelDecision = 'unchanged';
-      launch.reason = 'helper_policy_unchanged';
-      if (routed.modelResolved !== routed.modelRequested) {
-        launch.toModel = routed.modelResolved;
-        launch.reason = 'helper_token_budget';
-        launch.modelDecision = mode !== 'enforce' ? 'shadow' : meta.launch?.modelRewriteSupported ? 'rewrite' : 'suggestion';
-      }
-    }
-    const reasons = [];
-    if (launch.depthDecision === 'over_limit') reasons.push(`AgentGuard: a ${launch.callerType ?? 'helper'} agent (${launch.callerId ?? 'unknown'}) tried to launch another agent at depth ${launch.depth}. Your depth limit is ${maxDepth}.`);
-    if (launch.modelDecision === 'suggestion') reasons.push(`AgentGuard: Helper ${meta.launch?.agentType} passed your ${launch.tokenBudget} token budget (${sessionTokens} recorded). Choose ${launch.toModel} for this helper. This host has no verified per-launch model override.`);
     const initial = output.hookSpecificOutput?.permissionDecision;
     // A launch asked for by another agent's message waits for the owner.
     const untrusted = this.originCheck(meta, config, {launch: true});
@@ -1167,8 +1174,7 @@ class Engine {
     const local = localDecision({...meta, host: meta.host ?? hostContext().host}, {config, mode});
     const {guard, command, askRule, overrideAttempt, provider, model, capability, unitCostCents, requiredCapability} = local;
     let {reason} = local;
-    const actor = { tenantId: config.tenantId ?? 'local', sessionId: meta.sessionId, agentId: meta.agentId ?? session.agentId ?? meta.sessionId,
-      ...((session.matterId ?? config.defaultMatterId) ? { taskId: session.matterId ?? config.defaultMatterId } : {}), provider };
+    const actor = callActor(config, meta, provider);
     // A request from another agent's message, in a configured category: held
     // for the owner (ask) or refused (block), decided before caps.
     let untrusted = this.originCheck(meta, config, {categories: transient.categories, capability});
@@ -1182,9 +1188,9 @@ class Engine {
     const originBlocks = (untrusted?.action === 'block' || sendHold && this.originState(meta.sessionId).tainted && origin.settings(config).action === 'block') && mode === 'enforce';
     if (originBlocks) reason ||= origin.REASON;
     let decision;
-    const caps = [...(config.caps ?? []), ...(session.caps ?? []).map(cap => ({ ...cap, selector: { ...cap.selector, sessionId: meta.sessionId } }))]
-      .map(cap => ({ ...cap, action: cap.action ?? 'block' }));
-    const sessionCap = caps.find(cap => cap.window === 'per_session' && cap.action !== 'allow'
+    const caps = activeCaps(config, meta);
+    // A call with no price spends nothing, whatever has been spent before it.
+    const sessionCap = unitCostCents > 0 && caps.find(cap => cap.window === 'per_session' && cap.action !== 'allow'
       && !Object.entries(cap.selector ?? {}).some(([key, value]) => actor[key] !== value)
       && this.charges(meta.sessionId).filter(charge => charge.actor.tenantId === actor.tenantId
         && Object.entries(cap.selector ?? {}).every(([key, value]) => charge.actor[key] === value)).reduce((sum, charge) => sum + charge.cents, 0) + unitCostCents > cap.amountCents);
@@ -1192,6 +1198,7 @@ class Engine {
     // The team's shared caps, from the worker's cache: a reached cap is an org
     // cap whose action is block, until its window resets.
     const team = await this.teamGate(meta, unitCostCents);
+    if (answered(transient)) return noAnswer();
     if (team.block) reason ||= 'team_cap_reached';
     let approvalOutput, commandHeld = false, approvedOnce = false;
     const once = this.holdInstruction(meta);
@@ -1226,7 +1233,7 @@ class Engine {
         return {output: deny(message)};
       } else if (originAsk || sendAsk) approvedByOwner = true;
     }
-    const policy = { ...basePolicy, scope: { tenantId: actor.tenantId }, mode, caps: caps.filter(cap => cap.window !== 'per_session'), ...(requiredCapability ? { requiredCapability } : {}) };
+    const policy = { ...basePolicy, scope: { tenantId: actor.tenantId }, mode, caps: unitCostCents > 0 ? caps.filter(cap => cap.window !== 'per_session') : [], ...(requiredCapability ? { requiredCapability } : {}) };
     const call = {scope: actor, provider, model, inputTokens: 1000, outputTokens: 0, capabilityClaim: capability};
     if (reason && mode === 'enforce') decision = this.basic(meta, 'block', reason, actor);
     else {
@@ -1251,14 +1258,8 @@ class Engine {
       // Shadow mode records what the untrusted-origin check would have held.
       if ((untrusted || sendHold) && mode !== 'enforce' && decision.action === 'allow') decision.action = 'shadow';
     }
-    const windows = new Map();
-    if (decision.action !== 'block') for (const cap of caps) {
-      if (['per_call', 'per_session'].includes(cap.window) || Object.entries(cap.selector ?? {}).some(([key, value]) => actor[key] !== value)) continue;
-      const scopeKey = sdk.buildScopeKey({ ...policy.scope, ...cap.selector });
-      windows.set(`${scopeKey}:${cap.window}`, { scopeKey, window: cap.window, windowStart: startWindow(cap.window) });
-    }
     decision.plugin = { ...meta, event: 'decision', capabilityTier: capability, unitCostCents,
-      chargedCents: decision.action === 'block' ? 0 : unitCostCents, chargedWindows: [...windows.values()],
+      chargedCents: decision.action === 'block' ? 0 : unitCostCents, chargedWindows: decision.action === 'block' ? [] : chargeWindows(caps, actor),
       ...(reason ? { reasonCode: reason } : {}), ...this.originFields(meta.sessionId),
       ...(untrusted ? {originCategories: untrusted.categories} : {}), ...(send ? {agentSend: {reply, extras: send.extras}} : {}),
       ...(approvedByOwner ? {approved_by: 'owner'} : {}) };
@@ -1273,7 +1274,7 @@ class Engine {
     if (commandHeld) decision.plugin.approvalNeeded = true;
     if (approvalOutput && decision.action !== 'block') decision.plugin.approvalRuleId = approvalRule;
     this.licenseMetadata(decision, license, mode);
-    const explanation = reason === 'team_cap_reached' ? ` ${this.teamCapText(team)}` : builtInExplanation(meta, reason);
+    const explanation = reason === 'team_cap_reached' ? ` ${teamCapText(team)}` : builtInExplanation(meta, reason);
     // An override attempt is answered in Burn's words, which tell the agent to ask the person.
     const refusedOverride = overrideAttempt !== undefined && reason === overrideAttempt;
     const refusal = () => refusedOverride ? stopDeny(overrideRefusal(meta.host))

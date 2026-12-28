@@ -63,8 +63,8 @@ async function request(message, options = {}) {
   const input = path.join(loc.ipc, id + '.request');
   const output = path.join(loc.ipc, id + '.response');
   if (Date.now() >= expires) throw new Error('worker_timeout');
-  // Send exactly the cutoff the timer uses, outside the signed metadata.
-  writeMessage(input, gate === 'spend' ? {...message, deadlineMs: expires} : message);
+  // Send exactly the cutoff the timer uses, outside the signed metadata. After it this hook answers and records the call itself.
+  writeMessage(input, gate === 'spend' || gate === 'burn' && options.launch ? {...message, deadlineMs: expires, hookRecords: true} : message);
   return new Promise((resolve, reject) => {
     let finished = false, started = false, poll;
     const deadline = setTimeout(() => done(new Error('worker_timeout')), Math.max(0, expires - Date.now()));
@@ -118,8 +118,11 @@ function launchWait(meta, data) {
   if (meta.gate === 'spend') return {};
   let launch = false;
   try { launch = SPAWN.has(meta.toolName); } catch { launch = false; }
-  return launch ? {timeoutMs: Math.max(LAUNCH_MS, warmBudget(locations(data).data))} : {};
+  return launch ? {launch: true, timeoutMs: Math.max(LAUNCH_MS, warmBudget(locations(data).data))} : {};
 }
+
+// A launch is answered by then whatever Burn's lock does: the host ends this hook at fifteen seconds.
+const LAUNCH_END_MS = 11000;
 
 async function run(gate, options = {}) {
   const hookStart = Date.now() - Math.ceil(process.uptime() * 1000);
@@ -127,7 +130,7 @@ async function run(gate, options = {}) {
   // Benchmark mode handles the call only with the operator's signed consent for
   // this run; otherwise the normal gate below enforces.
   if (process.env.AGENTGUARD_BENCHMARK === '1' && await require('./benchmark.cjs').run(gate, text)) return;
-  let scanned = false, seen, result;
+  let scanned = false, seen, result, paths = {}, launch = false;
   let meta = { schema: 'agentguard.codex.v1', host: hostContext().host, requestId: crypto.randomUUID(), gate, toolName: 'unknown', sessionId: 'unknown', toolUseId: require('node:crypto').randomUUID(), startedAt: new Date().toISOString() };
   try {
     const raw = JSON.parse(text);
@@ -140,7 +143,10 @@ async function run(gate, options = {}) {
     // It is a host setting, not tool input: only this bounded identifier crosses
     // the IPC boundary, never the input or its text.
     if (gate === 'burn') { const mode = identifier(raw.permission_mode, null); if (mode) meta.permissionMode = mode; }
-    result = await request({ meta, ...(gate === 'burn' && typeof raw.cwd === 'string' ? {workingDirectory: raw.cwd} : {}), ...(gate === 'burn' && typeof raw.transcript_path === 'string' ? { transcriptPath: raw.transcript_path } : {}) }, {hookStart, ...launchWait(meta)});
+    if (gate === 'burn') paths = {...(typeof raw.cwd === 'string' ? {workingDirectory: raw.cwd} : {}), ...(typeof raw.transcript_path === 'string' ? {transcriptPath: raw.transcript_path} : {})};
+    const wait = launchWait(meta);
+    launch = gate === 'burn' && wait.launch === true;
+    result = await request({meta, ...paths}, {hookStart, ...wait});
     if (result.warning) process.stderr.write((result.output?.hookSpecificOutput?.permissionDecision === 'deny'
       ? 'AgentGuard refused the tool call and recorded the error.' : 'agentguard: internal error; allowed tool call; fail-open event recorded.')
       + (result.healthWarning ? ' ' + result.healthWarning.replace(/^agentguard: /, '') : '') + '\n');
@@ -156,8 +162,10 @@ async function run(gate, options = {}) {
     let cause = ['worker_timeout', 'worker_start', 'worker_response', 'ipc_directory_not_private', 'ipc_file_not_private'].includes(error?.message) ? error.message : 'hook_internal_error';
     let output = gate === 'receipt' ? {} : allow(), hookReason, answered;
     try {
-      if (gate === 'spend' && scanned) {
-        const fallback = require('./local-decision.cjs').spendFallback(meta, seen);
+      if (scanned) { try { require('./local-decision.cjs').saveMark(meta, seen.evidence); } catch { /* The call is still answered. */ } }
+      if ((gate === 'spend' || launch) && scanned) {
+        const local = require('./local-decision.cjs');
+        const fallback = launch ? await local.launchFallback(meta, seen, {...paths, until: hookStart + LAUNCH_END_MS}) : local.spendFallback(meta, seen);
         ({output, hookReason} = fallback);
         answered = fallback;
         cause = fallback.cause ?? cause;

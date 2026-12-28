@@ -24,17 +24,17 @@ test('Only the fifteen second spend timeout changes a reviewed Codex 0.154 hook 
   const entries = installedTrustEntries(installed);
   // Restore only the old timeout in memory to check all four real captures.
   const {hooks} = JSON.parse(fs.readFileSync(path.join(installed, 'hooks/hooks.json'), 'utf8'));
-  const spend = hooks.PreToolUse[0].hooks[1];
-  assert.equal(spend.timeout, 15);
-  spend.timeout = 2;
+  const [usage, spend] = hooks.PreToolUse[0].hooks;
+  for (const gate of [usage, spend]) { assert.equal(gate.timeout, 15); gate.timeout = 2; }
   const original = trustEntries(hooks);
   // Hooks added after that capture: SessionEnd, and UserPromptSubmit for requests from other agents.
   const later = ['session_end:0:0', 'user_prompt_submit:0:0'];
   assert.deepEqual(original.filter(entry => !later.some(suffix => entry.key.endsWith(suffix))), reviewedHashes.map(([suffix, hex]) => ({key: `agentguard@agentguard:hooks/hooks.json:${suffix}`, trusted_hash: `sha256:${hex}`})));
-  // Read from Codex 0.180.0 itself for the new definition (app-server hooks/list, Dec 28 2026).
+  // Read from Codex 0.180.0 itself for the new definitions (app-server hooks/list, Dec 28 2026).
+  const usageHash = 'sha256:dbf2d80e3134ee78738629d2f838d339fd5ab4c71c97ae1c96882a97461fde6d';
   const spendHash = 'sha256:bf1bd9966185b263b75e13b137204583229522946c6c28a77ccc1e466847b3e3';
-  assert.deepEqual(entries, original.map(entry => entry.key.endsWith('pre_tool_use:0:1')
-    ? {...entry, trusted_hash: spendHash} : entry));
+  assert.deepEqual(entries, original.map(entry => entry.key.endsWith('pre_tool_use:0:1') ? {...entry, trusted_hash: spendHash}
+    : entry.key.endsWith('pre_tool_use:0:0') ? {...entry, trusted_hash: usageHash} : entry));
   const prompt = entries.find(entry => entry.key.endsWith('user_prompt_submit:0:0'));
   assert.equal(prompt.trusted_hash, hash('UserPromptSubmit', {type: 'command', command: 'node "${PLUGIN_ROOT}/hooks/prompt-submit.cjs"', timeout: 2}, {}));
 });

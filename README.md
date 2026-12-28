@@ -99,7 +99,7 @@ The hooks in `hooks/hooks.json` run on every tool call, at session start and end
 - **SessionStart** (`session-start.cjs`): shows AgentGuard's startup lines and starts the background helper. Decides nothing.
 - **SessionEnd** (`session-end.cjs`): asks the worker for the session's work receipt, waits at most one second, and always lets the session end.
 - **PreModelSwitch and PostModelSwitch** (`model-switch.cjs`, Claude Code 2.1.251 and later; Codex has no such events, so there the worker notices a changed model from the tool calls): before a switch, shows what re-sending the conversation to the new model costs and, only at or above a limit you set, answers `ask`. It never answers `allow` or `deny`. After a switch, it adds one line to a local file that the worker signs as a ledger row, and the first time this machine runs a model it shows one line. It reads only your local policy, never the conversation, and contacts nothing. See "Model switches" below.
-- **Hook times.** Claude Code gives the spend gate fifteen seconds and PreModelSwitch ten seconds. Each other hook has two seconds. An ordinary admission leaves Claude Code’s own permission checks in place.
+- **Hook times.** Claude Code gives the spend gate and the usage gate fifteen seconds each and PreModelSwitch ten seconds. Each other hook has two seconds. An ordinary admission leaves Claude Code’s own permission checks in place.
 
 ### The mod: what it decides, changes, runs and sends
 
@@ -182,15 +182,29 @@ approval; in Codex the call is held and the approval is left for the worker. In 
 the gate can warn and lets the host decide. If the policy or the command scan
 cannot be read, only the default Guard Pack stops apply, in either mode.
 
+Limits hold too. A call that is over a spending cap by itself is refused, and so
+is every call after the team's shared cap is reached. Only the worker knows the
+running total of a session, an hour, a day or a month, so a priced call under
+such a cap is put to you: Claude Code asks, Codex holds it. A call with no price
+runs. A message to another agent is put to you as well.
+
+For a sub-agent launch the usage gate makes Burn's own decision from Burn's own
+store, under its lock, so launches made at the same moment stop at the limit and
+each one counts. If that store is locked by a process that is stuck, the launch
+is put to you, unless your Burn policy only watches. Launch depth, a helper over its token budget and a launch that
+another agent's message asked for follow the same rules as with the worker. A
+helper's model is not changed until the worker is back.
+
 The hook queues its answer locally when storage is writable. The worker
 records that answer in the signed ledger when it returns. It skips spend
 requests that have expired before it starts them. A pending record is unsigned
 until the worker signs it. A missing receipt does not tell you whether a tool ran.
 
-Codex and Claude Code give the spend gate fifteen seconds. The gate stops
-waiting for the worker after ten and normally answers within a few seconds.
-The rest is room for a machine that is slow to start the hook. Burn and the
-receipt hook each have two seconds and set aside 100 ms. Each hook subtracts time already spent since Node started.
+Codex and Claude Code give the spend gate and the usage gate fifteen seconds
+each. The spend gate stops waiting for the worker after ten, the usage gate
+after five and a half, and both normally answer within a few seconds. The rest
+is room for a machine that is slow to start the hook. The receipt hook has two
+seconds and sets aside 100 ms. Each hook subtracts time already spent since Node started.
 These limits are best effort. Startup before Node runs and delays in scheduling
 can still take a hook past its host limit. The host can continue after a hook
 failure or timeout. Keep separate access controls for documents and payments.
@@ -773,7 +787,8 @@ Matching calls claim `payment_initiate`; Bash and file-changing tools claim
 `requiredCapability` sets a required tier, and `maxCapability` limits the
 session's permitted tier. Explicit denies, ethical-wall entries, and
 allowlists are independent policy checks. The default monetary cost of an
-unpriced tool is zero: a cap cannot constrain unknown third-party charges.
+unpriced tool is zero: no spending cap stops it, and a cap cannot constrain
+unknown third-party charges.
 
 For `mcp__imanage__save_document`, the call's provider is `imanage` and model is
 `save_document`. `actor.taskId` carries the matter identifier and

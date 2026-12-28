@@ -18,7 +18,7 @@ const POLICY_VERBS = new Set(['preset', 'set-cap', 'set-depth', 'helper-model', 
 // both count as write targets for the built-in plugin-state stop.
 const WRITE = /(?:^|[._])(?:write|edit|multiedit|apply_patch|notebookedit|write_file|edit_file|create_file|update_file|str_replace_editor|str_replace_based_edit_tool|move_file|copy_file|rename_file|move|copy|rename)$/i;
 const STATE_VARIABLES = /\$\{?(?:PLUGIN_DATA|CLAUDE_PLUGIN_DATA|AGENTGUARD_HOME)\b/;
-const STATE_NAMES = new Set(['policy.json', 'org-policy.json', 'org-policy-status.json', 'policy-approvals', 'license-status', 'signing-key.hex', 'public-key.hex', 'fail-open-pending.ndjson', 'hook-outcomes-pending.ndjson', 'hook-answers-pending.ndjson', 'upgrade-moments', 'worker.ready', 'worker.lock',
+const STATE_NAMES = new Set(['policy.json', 'org-policy.json', 'org-policy-status.json', 'policy-approvals', 'license-status', 'signing-key.hex', 'public-key.hex', 'fail-open-pending.ndjson', 'hook-outcomes-pending.ndjson', 'hook-answers-pending.ndjson', 'hook-limits-pending.ndjson', 'upgrade-moments', 'worker.ready', 'worker.lock',
   // The keyed digest secret and the untrusted-origin marks the agent must not clear.
   'digest-key.hex', 'origin-state']);
 const DELETERS = new Set(['rm', 'remove-item', 'rmdir', 'unlink']);

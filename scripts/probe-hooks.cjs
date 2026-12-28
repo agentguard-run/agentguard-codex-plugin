@@ -116,7 +116,7 @@ async function runProbe({callsPerGate = 12, diskDelayMs = 0, watchEvents = true}
       check(child.status === 0, `${gate} call ${index} exited unsuccessfully: ${child.stderr || child.error?.message || child.status}`);
       const output = JSON.parse(child.stdout);
       if (child.stderr) {
-        const pending = ['fail-open-pending.ndjson', 'fail-open-pending.ndjson.recovering', 'hook-outcomes-pending.ndjson', 'hook-outcomes-pending.ndjson.recovering', 'hook-answers-pending.ndjson', 'hook-answers-pending.ndjson.recovering'].flatMap(file => readRows(path.join(data, file)));
+        const pending = require('../runtime/common.cjs').QUEUES.flatMap(file => readRows(path.join(data, file)));
         const own = readRows(ledgerFile).filter(row => row.decision.plugin?.toolUseId === toolUseId);
         const detail = {elapsedMs: round(elapsed), node: process.version, arch: process.arch, loadAverage: os.loadavg().map(round),
           reasons: pending.filter(row => row.toolUseId === toolUseId).map(row => row.reasonCode),
@@ -145,7 +145,7 @@ async function runProbe({callsPerGate = 12, diskDelayMs = 0, watchEvents = true}
     check(new Set(rows.map(row => row.decision.plugin.toolUseId)).size === expected.length, 'Duplicate hook decision identities were recorded.');
     report.signedEntries = rows.length;
     report.signedFailOpenEvents = rows.filter(row => row.decision.plugin.event === 'fail_open').length;
-    report.pendingFailOpenEvents = ['fail-open-pending.ndjson', 'fail-open-pending.ndjson.recovering', 'hook-outcomes-pending.ndjson', 'hook-outcomes-pending.ndjson.recovering', 'hook-answers-pending.ndjson', 'hook-answers-pending.ndjson.recovering'].reduce((count, filename) => count + readRows(path.join(data, filename)).length, 0);
+    report.pendingFailOpenEvents = require('../runtime/common.cjs').QUEUES.reduce((count, filename) => count + readRows(path.join(data, filename)).length, 0);
     const key = Buffer.from(fs.readFileSync(path.join(data, 'public-key.hex'), 'utf8').trim(), 'hex');
     report.chainVerified = (await sdk.verifyChain(rows, key)).ok;
     check(report.chainVerified, 'Signed decision chain failed verification.');

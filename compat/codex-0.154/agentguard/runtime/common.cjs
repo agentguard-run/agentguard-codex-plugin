@@ -26,8 +26,13 @@ function locations(dataOverride) {
     // not know for an allow and an allowed Guard Pack match for a refusal. They wait here for a worker that knows.
     outcomes: path.join(data, 'hook-outcomes-pending.ndjson'),
     // The same again for answers a 0.7.18 worker does not know: a question to the person, a hold on a marked session.
-    answers: path.join(data, 'hook-answers-pending.ndjson') };
+    answers: path.join(data, 'hook-answers-pending.ndjson'),
+    // And for answers a 0.7.19 worker does not know. A row here names its format: a worker leaves a newer one in place,
+    // so a later release needs no further file.
+    limits: path.join(data, 'hook-limits-pending.ndjson') };
 }
+const QUEUES = Object.freeze(['fail-open-pending.ndjson', 'hook-outcomes-pending.ndjson', 'hook-answers-pending.ndjson', 'hook-limits-pending.ndjson'].flatMap(name => [name, name + '.recovering']));
+const QUEUE_FORMAT = 1;
 function allow() { return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } }; }
 function writeWorkerPid(lock, pid) {
   const temporary = `${lock}.${process.pid}.${crypto.randomUUID()}`;
@@ -171,15 +176,19 @@ function takeWorking(meta) {
   return working;
 }
 const READ_BY_0718 = /^(?:guard_pack|burn_override:(?:command|file)|built_in:(?:plugin_state|policy_cli)|(?:command_rule|approval_unchecked):(?!untrusted_origin$).+|tool_not_allowlisted|tool_denied|ethical_wall|capability_tier_exceeded)$/;
-function spoolFailure(meta, reasonCode, hookReason, {hookMode, hookRules, hookCategories, asked} = {}) {
-  const { data, spool, outcomes, answers } = locations();
+// Refusals and questions about a limit, from 0.7.20 on.
+const NEW_IN_0720 = /^(?:cap:per_session|team_cap_reached|burn_stop|approval_(?:unchecked|asked):(?:spending_cap|team_cap|agent_send|launch_limits|max_depth|helper_model|burn_stop))$/;
+function spoolFailure(meta, reasonCode, hookReason, {hookMode, hookRules, hookCategories, hookCharge, hookBurnReceipt, asked} = {}) {
+  const { data, spool, outcomes, answers, limits } = locations();
   // The spool is drained by whichever worker runs next, so it never holds a working field either.
   meta = {...meta}; takeWorking(meta);
   try { fs.mkdirSync(data, { recursive: true, mode: 0o700 });
     const outcome = asked ? {hookOutcome: 'ask', hookReason: asked, event: 'decision'}
       : hookReason ? {hookOutcome: 'deny', hookReason, event: 'fail_closed'} : {hookOutcome: 'allow', event: 'fail_open'};
-    const file = asked || hookReason && !READ_BY_0718.test(hookReason) ? answers : hookReason || meta.guardRuleIds?.length ? outcomes : spool;
-    fs.appendFileSync(file, JSON.stringify({ ...meta, ...outcome, ...(hookMode ? {hookMode} : {}), ...(hookRules ? {hookRules} : {}), ...(hookCategories ? {hookCategories} : {}), reasonCode }) + '\n', { mode: 0o600 });
+    const recent = meta.gate === 'burn' && (asked || hookReason) || hookCharge || hookBurnReceipt || NEW_IN_0720.test(asked ?? hookReason ?? '');
+    const file = recent ? limits : asked || hookReason && !READ_BY_0718.test(hookReason) ? answers : hookReason || meta.guardRuleIds?.length ? outcomes : spool;
+    fs.appendFileSync(file, JSON.stringify({ ...meta, ...outcome, ...(hookMode ? {hookMode} : {}), ...(hookRules ? {hookRules} : {}), ...(hookCategories ? {hookCategories} : {}),
+      ...(hookCharge ? {hookCharge} : {}), ...(hookBurnReceipt ? {hookBurnReceipt} : {}), ...(recent ? {format: QUEUE_FORMAT} : {}), reasonCode }) + '\n', { mode: 0o600 });
   } catch { /* Storage failure is itself fail-open. Never include payload or filesystem error text. */ }
 }
 function normalizeHookOutput(output, options = {}) {
@@ -405,6 +414,6 @@ function runBurnHook(burn, gateway, meta, transcriptPath, options = {}) {
   }
   return warnings.some(Boolean) ? {systemMessage: warnings.filter(Boolean).join('\n')} : {};
 }
-module.exports = { locations, allow, deny, stopDeny, ask, metadata, identifier, OWNER_FALLBACK, stripControl, shellQuote, ownerCommandPrefix, spoolFailure, writeWorkerPid, SPAWN, WORKING_FIELDS, takeWorking,
+module.exports = { QUEUES, QUEUE_FORMAT, locations, allow, deny, stopDeny, ask, metadata, identifier, OWNER_FALLBACK, stripControl, shellQuote, ownerCommandPrefix, spoolFailure, writeWorkerPid, SPAWN, WORKING_FIELDS, takeWorking,
   hostContext, normalizeHookOutput, outcomeFlow, outcomeSuccess, minimumCapability, matchingExternalBurn, standaloneBurnCommand, runBurnHook,
   claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors, CURSOR_SAVE_MS, CURSOR_SAVE_EVENTS };

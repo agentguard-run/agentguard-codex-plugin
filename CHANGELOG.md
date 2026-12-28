@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.20 (2026-12-28)
+
+- Sub-agent limits hold when the worker does not answer. The hook counts the launch in Burn's own store, so launches made at the same moment still stop at the limit. Launch depth, a helper over its token budget and a launch that another agent's message asked for are checked too.
+- Spending caps and the team's shared caps hold when the worker does not answer. A call that is over a cap by itself, or any call after the team cap is reached, is refused. When only the worker knows the running total, a priced call is put to you: asked in Claude Code, held in Codex. Calls with no price run as before.
+- A message to another agent is put to you while the worker does not answer. A message that arrives in that time still marks the session.
+- A call with no price is never stopped by a spending cap, with or without the worker. Before, lowering a cap below what was already spent also stopped free calls.
+- When the worker finishes a call after the hook has answered it, the hook's answer is the one recorded.
+- The usage gate has fifteen seconds in Codex and Claude Code, like the spend gate. An ordinary call does not wait longer than before.
+- The hook definitions changed. After updating in Codex, run the setup command again, start a new session and review `/hooks`.
+
 ## 0.7.19 (2026-12-28)
 
 - When the worker does not answer, the spend gate also holds calls in a session that another agent's message marked. It reads the mark from this machine.

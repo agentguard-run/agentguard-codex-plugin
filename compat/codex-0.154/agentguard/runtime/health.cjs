@@ -102,7 +102,7 @@ class HealthTracker {
   }
   recordPending() {
     for (const record of this.records.values()) if (record.pending) { record.pending = false; this.revision += 1; }
-    for (const name of ['fail-open-pending.ndjson', 'fail-open-pending.ndjson.recovering', 'hook-outcomes-pending.ndjson', 'hook-outcomes-pending.ndjson.recovering', 'hook-answers-pending.ndjson', 'hook-answers-pending.ndjson.recovering']) {
+    for (const name of require('./common.cjs').QUEUES) {
       const filename = path.join(this.data, name);
       try {
         const stat = fs.lstatSync(filename);
