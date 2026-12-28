@@ -37,7 +37,7 @@ function fixture(t) {
   const queued = [];
   fs.appendFileSync = (file, text, ...args) => {
     append(file, text, ...args);
-    if ([loc.spool, loc.outcomes].includes(file)) queued.push(JSON.parse(text));
+    if ([loc.spool, loc.outcomes, loc.answers].includes(file)) queued.push(JSON.parse(text));
   };
   const out = process.stdout.write, err = process.stderr.write, uptime = process.uptime;
   process.uptime = () => 0.01;
@@ -81,7 +81,9 @@ test('G1: seeded calls agree with the enforce and shadow table when the worker n
   const f = fixture(t), next = generator(0x71801);
   fs.writeFileSync(path.join(temporary, 'robots.txt'), 'before');
   const command = (action, allowOnce) => ({commandRules: [{pattern: 'pwd', action, id: 'review', ...(allowOnce ? {allowOnce} : {})}]});
-  // Input, policy, expected refusal in enforce, optional team or Burn choice.
+  // Claude Code puts the question to the person itself. Codex has no such prompt, so the call is held.
+  const asks = id => (matrix.host === 'claude-code' ? 'approval_asked:' : 'approval_unchecked:') + id;
+  // Input, policy, expected refusal or question in enforce, optional team or Burn choice.
   const table = [
     [bash('pwd'), {}, null],
     [bash(pipe), {}, 'guard_pack'],
@@ -96,10 +98,10 @@ test('G1: seeded calls agree with the enforce and shadow table when the worker n
     [{tool_name: 'Write', tool_input: {file_path: path.join(f.data, 'policy.json')}}, {}, 'built_in:plugin_state'],
     [bash('node ' + require.resolve('../runtime/policy-cli.cjs') + ' preset strict'), {}, 'built_in:policy_cli'],
     [{tool_name: 'Write', tool_input: {file_path: 'robots.txt', content: 'after'}},
-      {guardPack: {rules: {GP020: 'ask'}}}, 'approval_unchecked:GP020'],
+      {guardPack: {rules: {GP020: 'ask'}}}, asks('GP020')],
     [bash('pwd'), command('block'), 'command_rule:review'],
     [bash('pwd'), command('block', true), 'approval_unchecked:review'],
-    [bash('pwd'), command('ask'), 'approval_unchecked:review'],
+    [bash('pwd'), command('ask'), asks('review')],
     [bash('pwd'), {allowedTools: ['^Read$']}, 'tool_not_allowlisted'],
     [bash('pwd'), {deniedTools: ['bash']}, 'tool_denied'],
     [bash('pwd'), {sessions: {here: {ethicalWall: ['Bash']}}}, 'ethical_wall'],
@@ -124,9 +126,11 @@ test('G1: seeded calls agree with the enforce and shadow table when the worker n
     const call = {...raw, tool_use_id: 'case-' + i};
     const {output, stderr} = await f.run('spend', call);
     const text = output.hookSpecificOutput?.permissionDecisionReason;
-    assert.equal(matrix.permission(output), reason ? 'deny' : 'allow', 'case ' + i + ' ' + reason + ' ' + text);
-    assert.match(stderr, reason ? /refused/ : /allowed/);
-    if (reason) {
+    const asked = reason?.startsWith('approval_asked:');
+    assert.equal(matrix.permission(output), asked ? 'ask' : reason ? 'deny' : 'allow', 'case ' + i + ' ' + reason + ' ' + text);
+    assert.match(stderr, asked ? /asked for your approval/ : reason ? /refused/ : /allowed/);
+    if (asked) assert.equal(text, `AgentGuard ${reason.slice('approval_asked:'.length)} requires your approval. Allow this one call in the permission prompt.`);
+    else if (reason) {
       assert.ok(text.endsWith(ending.trim()));
       if (reason.startsWith('approval_unchecked:')) assert.equal(text, held);
       else if (reason === 'guard_pack') assert.match(text, /^AgentGuard STOP GP001.*guard_pack:GP001:stop/);
@@ -147,9 +151,58 @@ test('G1: seeded calls agree with the enforce and shadow table when the worker n
   assert.equal(rows.length, 1056 * 3);
   assert.ok(rows.every(row => row.reasonCode === 'worker_timeout'));
   rows.forEach((row, i) => {
-    assert.equal(row.hookOutcome, outcomes[i] ? 'deny' : 'allow');
+    assert.equal(row.hookOutcome, outcomes[i]?.startsWith('approval_asked:') ? 'ask' : outcomes[i] ? 'deny' : 'allow');
     assert.equal(row.hookReason, outcomes[i] ?? undefined);
   });
+});
+
+test("G7: in a session another agent's message marked, a silent worker's hook answers as the worker would", async t => {
+  const f = fixture(t), next = generator(0x71901), origin = require('../runtime/untrusted-origin.cjs');
+  const engine = new Engine();
+  await engine.init();
+  t.after(() => engine.close());
+  const calls = [bash('pwd'), bash('git push --force origin feature'), bash('npm publish'), bash('git reset --hard HEAD'), {tool_name: 'Read', tool_input: {file_path: 'a.txt'}},
+    {tool_name: 'WebFetch', tool_input: {url: 'https://example.invalid'}}, {tool_name: 'mcp__stripe__create_payment', tool_input: {}}, bash(pipe)];
+  const seen = {};
+  for (let i = 0; i < 1000; i++) {
+    const raw = {...calls[next(calls.length)], session_id: 'marked-' + i, tool_use_id: 'call-' + i, cwd: temporary};
+    const tainted = next(3) > 0, action = ['ask', 'ask', 'block', 'off'][next(4)], mode = next(4) ? 'enforce' : 'shadow';
+    const required = next(4) ? {} : {toolRules: [{pattern: '^Bash$', requiredCapability: 'payment_initiate'}]};
+    f.policy({mode, untrustedOrigin: {action}, ...required});
+    if (tainted) origin.writeState(f.data, raw.session_id, {tainted: true, since: new Date().toISOString(), originTool: 'Read', delegationEntryHash: null});
+    const {output} = await f.run('spend', raw), row = f.rows().at(-1);
+    const meta = common.metadata({hook_event_name: 'PreToolUse', ...raw, tool_use_id: 'worker-' + i}, 'spend'), working = common.takeWorking(meta);
+    const worker = common.normalizeHookOutput((await engine.handle({meta, working})).output);
+    const answer = matrix.permission(output), label = JSON.stringify([raw.tool_name, raw.tool_input.command, tainted, action, mode, required]);
+    assert.equal(answer, matrix.permission(worker), label);
+    if (answer !== 'deny') assert.equal(output.systemMessage, worker.systemMessage, label);
+    else assert.ok(row.hookReason, 'every refusal says why: ' + label);
+    const text = output.hookSpecificOutput?.permissionDecisionReason ?? '';
+    if (row.hookReason === 'spend_or_capability_policy_blocked') assert.equal(text, `${worker.hookSpecificOutput.permissionDecisionReason.replace('; untrusted_origin', '')}${ending}`, label);
+    if (/untrusted_origin/.test(row.hookReason ?? '')) {
+      assert.ok(tainted && mode === 'enforce' && action !== 'off', label);
+      if (answer === 'ask') assert.equal(text, worker.hookSpecificOutput.permissionDecisionReason);
+      else if (action === 'block') assert.equal(text, worker.hookSpecificOutput.permissionDecisionReason + '\n' + ending.trim());
+      else assert.ok(text.startsWith(origin.originAskText('Read')) && text.endsWith(held), text);
+    }
+    seen[`${answer}:${row.hookReason ?? '-'}`] = (seen[`${answer}:${row.hookReason ?? '-'}`] ?? 0) + 1;
+  }
+  assert.ok((seen['deny:spend_or_capability_policy_blocked'] ?? 0) > 20, JSON.stringify(seen));
+  assert.ok((seen['deny:untrusted_origin'] ?? 0) > 50, JSON.stringify(seen));
+  assert.ok((seen[matrix.host === 'claude-code' ? 'ask:approval_asked:untrusted_origin' : 'deny:approval_unchecked:untrusted_origin'] ?? 0) > 100, JSON.stringify(seen));
+});
+
+test('G7: a message that arrives with this call marks it, and only the worker clears a mark', t => {
+  const f = fixture(t), origin = require('../runtime/untrusted-origin.cjs');
+  f.policy({mode: 'enforce'});
+  const meta = {host: matrix.host, gate: 'spend', toolName: 'Bash', toolUseId: 'x', guardRuleIds: []}, categories = ['network'];
+  const {commandPolicyHash, commandRuleIds} = common.metadata({hook_event_name: 'PreToolUse', ...bash('pwd'), session_id: 'a', tool_use_id: 'x', cwd: temporary}, 'spend');
+  const answer = (sessionId, evidence) => matrix.permission(local.spendFallback({...meta, commandPolicyHash, commandRuleIds, sessionId}, {categories, evidence}).output);
+  assert.equal(answer('fresh', undefined), 'allow');
+  assert.notEqual(answer('fresh', {markerAt: Date.now()}), 'allow');
+  assert.equal(answer('fresh', 'not evidence'), 'allow');
+  origin.writeState(f.data, 'old', {tainted: true, since: new Date(Date.now() - 60000).toISOString(), originTool: 'Read', delegationEntryHash: null});
+  assert.notEqual(answer('old', {transcriptKind: 'human', transcriptAt: Date.now(), transcriptPromptId: 'p'}), 'allow');
 });
 
 test('G1: all six failure causes use the same refusal and a fallback exception allows', async t => {

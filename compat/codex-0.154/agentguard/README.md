@@ -99,7 +99,7 @@ The hooks in `hooks/hooks.json` run on every tool call, at session start and end
 - **SessionStart** (`session-start.cjs`): shows AgentGuard's startup lines and starts the background helper. Decides nothing.
 - **SessionEnd** (`session-end.cjs`): asks the worker for the session's work receipt, waits at most one second, and always lets the session end.
 - **PreModelSwitch and PostModelSwitch** (`model-switch.cjs`, Claude Code 2.1.251 and later; Codex has no such events, so there the worker notices a changed model from the tool calls): before a switch, shows what re-sending the conversation to the new model costs and, only at or above a limit you set, answers `ask`. It never answers `allow` or `deny`. After a switch, it adds one line to a local file that the worker signs as a ledger row, and the first time this machine runs a model it shows one line. It reads only your local policy, never the conversation, and contacts nothing. See "Model switches" below.
-- **Hook times.** Claude Code gives the spend gate five seconds and PreModelSwitch ten seconds. Each other hook has two seconds. An ordinary admission leaves Claude Code’s own permission checks in place.
+- **Hook times.** Claude Code gives the spend gate fifteen seconds and PreModelSwitch ten seconds. Each other hook has two seconds. An ordinary admission leaves Claude Code’s own permission checks in place.
 
 ### The mod: what it decides, changes, runs and sends
 
@@ -176,8 +176,9 @@ and enforcement mode; the plugin does not disable them.
 The spend gate asks the worker to decide each call. If the worker does not
 answer in time, the gate checks the call locally. In enforce mode it applies
 Guard Pack stops, Burn override rules, built-in stops, command rules, tool
-lists, ethical walls and capability limits. It holds a call that needs an
-approval and leaves the approval for the worker to check. In shadow mode
+lists, ethical walls and capability limits. A session that another agent's
+message marked stays marked. Claude Code asks you about a call that needs an
+approval; in Codex the call is held and the approval is left for the worker. In shadow mode
 the gate can warn and lets the host decide. If the policy or the command scan
 cannot be read, only the default Guard Pack stops apply, in either mode.
 
@@ -186,9 +187,10 @@ records that answer in the signed ledger when it returns. It skips spend
 requests that have expired before it starts them. A pending record is unsigned
 until the worker signs it. A missing receipt does not tell you whether a tool ran.
 
-Codex and Claude Code give the spend gate five seconds. The gate sets aside
-800 ms to answer. Burn and the receipt hook each have two seconds and set
-aside 100 ms. Each hook subtracts time already spent since Node started.
+Codex and Claude Code give the spend gate fifteen seconds. The gate stops
+waiting for the worker after ten and normally answers within a few seconds.
+The rest is room for a machine that is slow to start the hook. Burn and the
+receipt hook each have two seconds and set aside 100 ms. Each hook subtracts time already spent since Node started.
 These limits are best effort. Startup before Node runs and delays in scheduling
 can still take a hook past its host limit. The host can continue after a hook
 failure or timeout. Keep separate access controls for documents and payments.

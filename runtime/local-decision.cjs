@@ -2,7 +2,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const {minimumCapability, allow, deny, stopDeny, locations, SPAWN} = require('./common.cjs');
+const {minimumCapability, allow, deny, stopDeny, ask, locations, SPAWN, ownerCommandPrefix} = require('./common.cjs');
+const origin = require('./untrusted-origin.cjs');
 const {guardResult} = require('./guard-pack.cjs');
 const loadBurn = () => require('./dependencies.cjs').loadDependency('@agentguard-run/burn');
 const tiers = ['read_only', 'data_write', 'payment_initiate', 'payment_execute'];
@@ -108,7 +109,20 @@ function guardFallback(meta) {
   const guard = failureGuard(meta);
   return {...(guard.stop ? refuse('guard_pack', guard.message) : admit(guard)), hookMode: 'enforce', hookRules: ruleActions(guard)};
 }
-function spendFallback(meta) {
+function askRuleLead(ruleId) {
+  return ruleId === 'network' ? 'AgentGuard network (shell and connector calls) requires your approval.' : `AgentGuard ${ruleId} requires your approval.`;
+}
+// A session marked by another agent's message, from the mark on disk and what this hook just read. Only the worker
+// clears a mark: it knows whether the newest prompt is the one that carried the message.
+function originHold(meta, config, capability, {categories, evidence} = {}) {
+  const current = origin.settings(config);
+  if (current.action === 'off') return null;
+  const state = origin.readState(locations().data, meta.sessionId);
+  if (!state.tainted && origin.change(state, origin.cleanEvidence(evidence)) !== 'taint') return null;
+  const held = origin.matched(current, {categories, capability});
+  return held.length ? {action: current.action, tool: state.originTool ?? null, categories: held} : null;
+}
+function spendFallback(meta, seen) {
   if (SPAWN.has(meta.toolName)) return admit();
   if (meta.commandScanFailed) return guardFallback(meta);
   let state;
@@ -116,22 +130,37 @@ function spendFallback(meta) {
   catch { return guardFallback(meta); }
   try {
     const {policyMode} = require('./policy-state.cjs'), hookMode = policyMode(state.config, state.license);
-    return {...policyFallback(meta, state, hookMode), hookMode};
+    return {...policyFallback(meta, state, hookMode, seen), hookMode};
   }
   catch { return {...guardFallback(meta), cause: 'hook_internal_error'}; }
 }
-function policyFallback(meta, {config, license}, mode) {
-  const {reason, command, askRule, guard, overrideAttempt} = localDecision(meta, {config, mode});
-  const said = answer => ({...answer, hookRules: ruleActions(guard)});
+function policyFallback(meta, {config, license}, mode, seen) {
+  const {reason, command, askRule, guard, overrideAttempt, capability, requiredCapability} = localDecision(meta, {config, mode});
+  let hold = null;
+  const said = answer => ({...answer, hookRules: ruleActions(guard), hookCategories: hold?.categories});
   if (mode !== 'enforce') return said(admit(guard));
   // Only the winning rule can be approved. A stricter list or tier still wins.
   const approval = command?.allowOnce && reason === `command_rule:${command.id}` ? command.id : !reason && askRule;
-  if (approval) return said(refuse('approval_unchecked:' + approval, 'AgentGuard could not check for an approval, so this call is held.'));
-  if (!reason) return said(admit(guard));
-  if (reason === overrideAttempt) return said(refuse(reason, overrideRefusal(meta.host), stopDeny));
-  const reasons = [reason, ...guardReasons(guard), ...scanReasons(meta)];
+  const unchecked = 'AgentGuard could not check for an approval, so this call is held.';
+  hold = reason ? null : originHold(meta, config, capability, seen);
+  if (hold?.action === 'block') {
+    const prefix = ownerCommandPrefix({data: locations().data, host: meta.host});
+    return said(refuse(origin.REASON, meta.host === 'claude-code' ? origin.originClaudeBlockText(hold.tool, prefix) : origin.originCodexBlockText(hold.tool, prefix), stopDeny));
+  }
+  // A call below the capability its own tool rule requires is refused whatever the person would answer.
+  const below = !reason && requiredCapability && tiers.indexOf(capability) < tiers.indexOf(requiredCapability) ? 'spend_or_capability_policy_blocked' : null;
+  // Claude Code asks the person itself, so the question needs no worker.
+  if (!reason && !below && (askRule || hold) && meta.host === 'claude-code') {
+    return said({output: {...ask([askRule ? `${askRuleLead(askRule)} Allow this one call in the permission prompt.` : null, hold ? origin.originAskText(hold.tool) : null].filter(Boolean).join(' ')), ...(guard.warning ? {systemMessage: guard.message} : {})},
+      asked: 'approval_asked:' + (askRule ?? origin.REASON)});
+  }
+  if (approval && !(below && meta.host === 'claude-code')) return said(refuse('approval_unchecked:' + approval, unchecked));
+  if (hold && !(below && meta.host === 'claude-code')) return said(refuse('approval_unchecked:' + origin.REASON, `${origin.originAskText(hold.tool)} ${unchecked}`));
+  if (!reason && !below) return said(admit(guard));
+  if (reason && reason === overrideAttempt) return said(refuse(reason, overrideRefusal(meta.host), stopDeny));
+  const reasons = [reason ?? below, ...guardReasons(guard), ...scanReasons(meta)];
   if (license.reason) reasons.unshift(license.reason);
-  return said(refuse(guard.stop && reason === guard.message ? 'guard_pack' : reason,
+  return said(refuse(guard.stop && reason === guard.message ? 'guard_pack' : reason ?? below,
     reasons.join('; ') + builtInExplanation(meta, reason)));
 }
-module.exports = {localDecision, failureGuard, burnEnforcing, overrideRefusal, guardReasons, scanReasons, builtInExplanation, spendFallback};
+module.exports = {localDecision, failureGuard, askRuleLead, burnEnforcing, overrideRefusal, guardReasons, scanReasons, builtInExplanation, spendFallback};

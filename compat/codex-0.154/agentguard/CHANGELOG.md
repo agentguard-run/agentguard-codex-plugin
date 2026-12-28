@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.19 (2026-12-28)
+
+- When the worker does not answer, the spend gate also holds calls in a session that another agent's message marked. It reads the mark from this machine.
+- In Claude Code, a call that needs your approval is asked in the permission prompt even when the worker does not answer. In Codex it is held.
+- The spend gate has fifteen seconds in Codex and Claude Code. It still answers by itself within a few seconds; the rest is room for a machine that is slow to start it.
+- The hook definitions changed. After updating in Codex, run the setup command again, start a new session and review `/hooks`.
+
 ## 0.7.18 (2026-12-27)
 
 - The spend gate has five seconds in Codex and Claude Code. If the worker takes too long, the gate applies local rules in enforce mode and holds calls that need approval. Shadow mode still only warns. If the policy or the command scan cannot be read, only the default Guard Pack stops apply, in either mode.

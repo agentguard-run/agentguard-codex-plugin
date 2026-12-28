@@ -14,15 +14,15 @@ test('G4: one deadline includes process time and caps every wait, even at the bo
   const next = n => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 5) % n;
   for (let i = 0; i < 1600; i++) {
     const gate = ['burn', 'spend', 'receipt'][next(3)], start = 1800000000000 + next(1000000);
-    const usable = gate === 'spend' ? 4200 : 1900;
-    const elapsed = i < 3 ? usable + i - 1 : next(6000);
+    const usable = gate === 'spend' ? 10000 : 1900;
+    const elapsed = i < 3 ? usable + i - 1 : next(12000);
     const budget = [next(7000), coldBudget(gate), 1500, normalizeBudget(next(4000), gate)][next(4)];
     const deadline = hookDeadline(gate, start, start + elapsed, budget);
     assert.equal(deadline - (start + elapsed), Math.min(budget, usable - elapsed));
   }
   for (const gate of Object.keys(HOST_LIMIT_MS)) {
     const data = path.join(temporary, 'expired-' + gate);
-    await assert.rejects(client.request({meta: {gate}}, {data, hookStart: Date.now() - 6000}), /worker_timeout/);
+    await assert.rejects(client.request({meta: {gate}}, {data, hookStart: Date.now() - 16000}), /worker_timeout/);
     assert.equal(fs.existsSync(locations(data).ipc), false);
   }
 });
@@ -41,7 +41,7 @@ test('G4: stored 250 is unset only for spend and shorter valid waits are kept', 
 });
 
 test('G4: both host files match every tool hook limit, including failure receipts', () => {
-  assert.deepEqual(HOST_LIMIT_MS, {burn: 2000, spend: 5000, receipt: 2000});
+  assert.deepEqual(HOST_LIMIT_MS, {burn: 2000, spend: 15000, receipt: 2000});
   for (const file of ['hooks', 'codex-hooks']) {
     const {hooks} = require('../hooks/' + file + '.json');
     const seen = [];
@@ -71,6 +71,7 @@ test('G4: a silent worker leaves time for the spend refusal before the host limi
   const elapsed = performance.now() - start;
   t.diagnostic(matrix.host + ' silent worker took ' + Math.round(elapsed) + ' ms');
   assert.equal(child.status, 0, child.stderr);
+  // It answers by itself long before the host would end it: the rest of the limit is room for a slow machine.
   assert.ok(elapsed < HOST_LIMIT_MS.spend);
   const output = JSON.parse(child.stdout);
   assert.equal(matrix.permission(output), 'deny');

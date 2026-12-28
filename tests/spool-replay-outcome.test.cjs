@@ -182,6 +182,40 @@ test('a page rule set to stop is recorded as the refusal it was, and each row ke
   assert.ok(decisions().every(row => !Object.hasOwn(row.plugin, 'hookMode') && !Object.hasOwn(row.plugin, 'hookRules')));
 });
 
+test('a question the hook put to the person is recorded as asked, and a held or refused marked call as refused', async t => {
+  const {engine, record, decisions} = await fixture(t);
+  record({toolUseId: 'asked', hookOutcome: 'ask', hookReason: 'approval_asked:untrusted_origin', hookMode: 'enforce'});
+  record({toolUseId: 'held', hookOutcome: 'deny', hookReason: 'approval_unchecked:untrusted_origin', hookMode: 'enforce'});
+  record({toolUseId: 'blocked', hookOutcome: 'deny', hookReason: 'untrusted_origin', hookMode: 'enforce'});
+  record({toolUseId: 'odd', hookOutcome: 'ask', hookReason: 'anything', hookMode: 'enforce'});
+  await engine.drainSpool();
+  assert.deepEqual(decisions().map(row => [row.plugin.toolUseId, row.action, row.plugin.event, row.reasons]), [
+    ['asked', 'allow', 'decision', ['deferred_ask', 'approval_asked:untrusted_origin']],
+    ['held', 'block', 'fail_closed', ['deferred_fail_closed', 'approval_unchecked:untrusted_origin']],
+    ['blocked', 'block', 'fail_closed', ['deferred_fail_closed', 'untrusted_origin']],
+    ['odd', 'allow', 'fail_open', ['deferred_fail_open', 'hook_outcome_mismatch']]]);
+  assert.deepEqual(decisions().map(row => row.plugin.approvalRuleId), ['untrusted_origin', undefined, undefined, undefined]);
+  // Asked about the same call again, the worker asks again: a question is never replayed as a yes.
+  if (matrix.host === 'claude-code') {
+    const meta = {host: matrix.host, gate: 'spend', toolName: 'Bash', sessionId: 'replay', toolUseId: 'asked'};
+    assert.equal(matrix.permission((await engine.handle({meta})).output), 'ask');
+  }
+});
+
+test('a yes to the question the hook asked counts as approved and clears the mark, as with the worker', async t => {
+  const {engine, spool, base, data, decisions} = await fixture(t), origin = require('../runtime/untrusted-origin.cjs');
+  origin.writeState(data, base.sessionId, {tainted: true, since: new Date().toISOString(), originTool: 'Read', delegationEntryHash: null});
+  spoolFailure({...base, toolUseId: 'asked'}, 'worker_timeout', undefined, {hookMode: 'enforce', hookCategories: ['network'], asked: 'approval_asked:untrusted_origin'});
+  const pending = new (require('../runtime/health.cjs').HealthTracker)({data}).recordPending();
+  assert.equal(pending.lastHour.failOpenCount, 0, 'a question to the person is not a call let through');
+  await engine.handle({meta: {...base, gate: 'receipt', toolUseId: 'asked', success: true, outputBytes: 1, requestId: 'r'}});
+  const asked = decisions().find(row => row.plugin.toolUseId === 'asked' && row.plugin.gate === 'spend');
+  assert.deepEqual([asked.plugin.origin, asked.plugin.originCategories], [origin.ORIGIN, ['network']]);
+  assert.equal(decisions().find(row => row.plugin.event === 'outcome').plugin.approved_by, 'owner');
+  assert.equal(origin.readState(data, base.sessionId).tainted, false);
+  assert.equal(fs.existsSync(spool), false);
+});
+
 test('a hook leaves its answer where only a worker that knows it will read it', async t => {
   const {engine, spool, base, decisions} = await fixture(t);
   spoolFailure({...base, toolUseId: 'listed'}, 'worker_timeout', 'tool_denied', {hookMode: 'enforce'});
@@ -194,8 +228,15 @@ test('a hook leaves its answer where only a worker that knows it will read it', 
   await engine.drainSpool();
   assert.deepEqual(decisions().map(row => [row.plugin.toolUseId, row.action]), [['plain', 'allow'], ['listed', 'block'], ['warned', 'allow']]);
   assert.equal(fs.existsSync(engine.loc.outcomes), false);
+  // What a 0.7.18 worker does not know waits where that worker never looks.
+  for (const [reason, asked] of [['untrusted_origin'], ['approval_unchecked:untrusted_origin'], ['spend_or_capability_policy_blocked'], [undefined, 'approval_asked:network']]) {
+    spoolFailure({...base, toolUseId: 'newer'}, 'worker_timeout', reason, {hookMode: 'enforce', asked});
+    assert.equal(fs.existsSync(spool) || fs.existsSync(engine.loc.outcomes), false, reason ?? asked);
+    assert.equal(fs.statSync(engine.loc.answers).mode & 0o077, 0);
+    fs.unlinkSync(engine.loc.answers);
+  }
   const {scanCommands} = require('../runtime/command-policy.cjs');
-  for (const name of ['fail-open-pending.ndjson', 'hook-outcomes-pending.ndjson']) {
+  for (const name of ['fail-open-pending.ndjson', 'hook-outcomes-pending.ndjson', 'hook-answers-pending.ndjson']) {
     for (const file_path of [name, path.join(engine.loc.data, name)]) {
       assert.equal(scanCommands({version: 1}, 'Write', {file_path, content: ''}, {cwd: engine.loc.data}).builtInStop, 'plugin_state', file_path);
     }

@@ -127,12 +127,14 @@ async function run(gate, options = {}) {
   // Benchmark mode handles the call only with the operator's signed consent for
   // this run; otherwise the normal gate below enforces.
   if (process.env.AGENTGUARD_BENCHMARK === '1' && await require('./benchmark.cjs').run(gate, text)) return;
-  let scanned = false, result;
+  let scanned = false, seen, result;
   let meta = { schema: 'agentguard.codex.v1', host: hostContext().host, requestId: crypto.randomUUID(), gate, toolName: 'unknown', sessionId: 'unknown', toolUseId: require('node:crypto').randomUUID(), startedAt: new Date().toISOString() };
   try {
     const raw = JSON.parse(text);
     meta = metadata(raw, gate);
     scanned = true;
+    // The request takes these off `meta`. The gate needs them if it has to answer without the worker.
+    seen = {categories: meta.actionCategories, evidence: meta.originEvidence};
     // The host's permission mode (default, acceptEdits, auto, plan, dontAsk,
     // bypassPermissions) decides whether a Burn STOP can wait for the person.
     // It is a host setting, not tool input: only this bounded identifier crosses
@@ -155,7 +157,7 @@ async function run(gate, options = {}) {
     let output = gate === 'receipt' ? {} : allow(), hookReason, answered;
     try {
       if (gate === 'spend' && scanned) {
-        const fallback = require('./local-decision.cjs').spendFallback(meta);
+        const fallback = require('./local-decision.cjs').spendFallback(meta, seen);
         ({output, hookReason} = fallback);
         answered = fallback;
         cause = fallback.cause ?? cause;
@@ -165,7 +167,8 @@ async function run(gate, options = {}) {
       }
     } catch { cause = 'hook_internal_error'; }
     spoolFailure(meta, cause, hookReason, answered);
-    process.stderr.write(hookReason ? 'AgentGuard refused the tool call. The worker did not answer.\n'
+    process.stderr.write(answered?.asked ? 'AgentGuard asked for your approval. The worker did not answer.\n'
+      : hookReason ? 'AgentGuard refused the tool call. The worker did not answer.\n'
       : 'agentguard: internal error; allowed tool call; audit recovery queued when storage is writable.\n');
     process.stdout.write(JSON.stringify(hookOutput(output, options)) + '\n');
   }

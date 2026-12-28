@@ -11,7 +11,7 @@ const burn = require('./dependencies.cjs').loadDependency('@agentguard-run/burn'
 const { OwnedLogStore } = require('./owned-log.cjs');
 const {readSessionLicense} = require('./license.cjs');
 const {guardResult, RULES} = require('./guard-pack.cjs');
-const {localDecision, failureGuard, overrideRefusal, guardReasons, scanReasons, builtInExplanation} = require('./local-decision.cjs');
+const {localDecision, failureGuard, askRuleLead, overrideRefusal, guardReasons, scanReasons, builtInExplanation} = require('./local-decision.cjs');
 const {policyState, policyMode} = require('./policy-state.cjs');
 const {notifyStop} = require('./notify-stop.cjs');
 const { locations, allow, deny, stopDeny, SPAWN, hostContext, runBurnHook, matchingExternalBurn, outcomeFlow, identifier, OWNER_FALLBACK, ownerCommandPrefix, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors } = require('./common.cjs');
@@ -53,6 +53,7 @@ function withoutTransient(meta) {
   delete copy.hookReason;
   delete copy.hookMode;
   delete copy.hookRules;
+  delete copy.hookCategories;
   return copy;
 }
 
@@ -63,7 +64,7 @@ function validDenial(row) {
   if (row.gate !== 'spend' || typeof reason !== 'string' || reason.length > 'approval_unchecked:'.length + 128) return false;
   if (!identifier(row.sessionId, null) || !identifier(row.toolUseId, null)) return false;
   if (!identifier(row.toolName, null) || SPAWN.has(row.toolName)) return false;
-  if (['tool_not_allowlisted', 'tool_denied', 'ethical_wall', 'capability_tier_exceeded'].includes(reason)) return true;
+  if (['tool_not_allowlisted', 'tool_denied', 'ethical_wall', 'capability_tier_exceeded', 'spend_or_capability_policy_blocked', origin.REASON, 'approval_unchecked:' + origin.REASON].includes(reason)) return true;
   const hasGuard = id => Array.isArray(row.guardRuleIds) && row.guardRuleIds.includes(id);
   if (reason === 'guard_pack') return RULES.some(rule => hasGuard(rule.id));
   if (reason === 'burn_override:command' || reason === 'burn_override:file') return row.burnOverride === reason.slice('burn_override:'.length);
@@ -101,9 +102,6 @@ const basePolicy = { id: 'agentguard-codex', name: 'AgentGuard tool policy', sco
 const callKey = meta => JSON.stringify([meta.sessionId, meta.toolUseId]);
 const governs = meta => meta.gate === 'spend' ? !SPAWN.has(meta.toolName) : meta.gate === 'burn' && SPAWN.has(meta.toolName);
 const CHARGE_FOLD = 2048;
-function askRuleLead(ruleId) {
-  return ruleId === 'network' ? 'AgentGuard network (shell and connector calls) requires your approval.' : `AgentGuard ${ruleId} requires your approval.`;
-}
 const burnHome = () => process.env.AGENTGUARD_HOME || path.join(os.homedir(), '.agentguard');
 // Burn has no policy override parameter. Its gateway and hook helpers read the
 // loadPolicy export of Burn's policy module (policy.js in 0.3.x) at call time,
@@ -853,7 +851,7 @@ class Engine {
   rememberRecovered(decision) {
     const meta = decision.plugin, call = callKey(meta), key = `${meta.gate}:${call}`;
     this.failures.add(key);
-    if (meta.event === 'fail_open' && !this.completed.has(key) && governs(meta)) {
+    if ((meta.event === 'fail_open' || meta.reasonCode === 'deferred_ask') && !this.completed.has(key) && governs(meta)) {
       this.pending.set(call, decision);
       this.completed.set(key, decision);
     }
@@ -869,25 +867,32 @@ class Engine {
       return;
     }
     const denied = row.hookOutcome === 'deny' && validDenial(row);
-    const mismatch = !denied && (row.hookOutcome !== 'allow' || Object.hasOwn(row, 'hookReason'));
-    if (this.failures.has(`${meta.gate}:${callKey(meta)}`)) return;
-    const decision = this.basic(meta, denied ? 'block' : 'allow', denied ? 'deferred_fail_closed' : 'deferred_fail_open');
-    decision.plugin.event = denied ? 'fail_closed' : 'fail_open';
+    // The person was asked in the host's own prompt. The host does not say what they answered; the receipt shows whether it ran.
+    const asked = row.hookOutcome === 'ask' && row.gate === 'spend' && /^approval_asked:[A-Za-z0-9_./:@-]{1,128}$/.test(row.hookReason ?? '');
+    const mismatch = !denied && !asked && (row.hookOutcome !== 'allow' || Object.hasOwn(row, 'hookReason'));
+    const key = `${meta.gate}:${callKey(meta)}`;
+    if (this.failures.has(key) || asked && this.completed.get(key)?.plugin.reasonCode === 'deferred_ask') return;
+    const decision = this.basic(meta, denied ? 'block' : 'allow', denied ? 'deferred_fail_closed' : asked ? 'deferred_ask' : 'deferred_fail_open');
+    decision.plugin.event = denied ? 'fail_closed' : asked ? 'decision' : 'fail_open';
     // The mode the hook answered in. Only enforce refuses; a row that does not say gets the current mode.
     if (!denied) {
       try { decision.enforcementMode = ['enforce', 'shadow'].includes(row.hookMode) ? row.hookMode : this.context(meta).mode; }
       catch { decision.enforcementMode = 'shadow'; }
     }
-    if (denied) decision.reasons.push(row.hookReason);
+    if (denied || asked) decision.reasons.push(row.hookReason);
+    // The same mark the worker puts on a call it asked the person about: an open question, not a plain allow.
+    if (asked) decision.plugin.approvalRuleId = row.hookReason.slice('approval_asked:'.length);
+    // The link to the message that marked the session: with it, the person's yes clears the mark as usual.
+    if ((denied || asked) && Array.isArray(row.hookCategories)) Object.assign(decision.plugin, this.originFields(meta.sessionId), {originCategories: origin.CATEGORIES.filter(name => row.hookCategories.includes(name))});
     if (mismatch) decision.reasons.push('hook_outcome_mismatch');
     // List the scan matches as the hook's policy had them. Only the hook chose the outcome.
-    const guard = guardResult(meta.guardRuleIds ?? [], {rules: row.hookRules ?? {}}, denied ? 'enforce' : 'shadow', meta.guardScanReason === 'guard_branch_unknown' ? ['GP003', 'GP004'] : []);
+    const guard = guardResult(meta.guardRuleIds ?? [], {rules: row.hookRules ?? {}}, denied || asked ? 'enforce' : 'shadow', meta.guardScanReason === 'guard_branch_unknown' ? ['GP003', 'GP004'] : []);
     if (guard.matches.length) { decision.plugin.guardPack = guard.matches; decision.plugin.guardPackMessage = guard.message; }
     await this.append(decision);
     this.rememberRecovered(decision);
   }
   async drainSpool() {
-    for (const file of [this.loc.spool, this.loc.outcomes]) await this.drainQueue(file);
+    for (const file of [this.loc.spool, this.loc.outcomes, this.loc.answers]) await this.drainQueue(file);
   }
   async drainQueue(file) {
     const batch = file + '.recovering';

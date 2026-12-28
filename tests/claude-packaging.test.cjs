@@ -56,8 +56,8 @@ test('Claude failure receipts and Codex hooks use the same scripts with host-nat
       for (const hook of group.hooks) {
         assert.equal(hook.type, 'command');
         // A PreModelSwitch hook that times out blocks the switch, so it gets
-        // room for a slow start. The spend gate has five seconds.
-        assert.equal(hook.timeout, event === 'PreModelSwitch' ? 10 : hook.command.includes('/spend-gate.cjs') ? 5 : 2);
+        // room for a slow start. The spend gate has fifteen seconds.
+        assert.equal(hook.timeout, event === 'PreModelSwitch' ? 10 : hook.command.includes('/spend-gate.cjs') ? 15 : 2);
         assert.match(hook.command, /\$\{CLAUDE_PLUGIN_ROOT\}/);
         const script = hook.command.match(/\/hooks\/([a-z-]+\.cjs)/)?.[1];
         assert.ok(script && fs.existsSync(path.join(root, 'hooks', script)));

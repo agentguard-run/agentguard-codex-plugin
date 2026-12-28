@@ -102,7 +102,7 @@ class HealthTracker {
   }
   recordPending() {
     for (const record of this.records.values()) if (record.pending) { record.pending = false; this.revision += 1; }
-    for (const name of ['fail-open-pending.ndjson', 'fail-open-pending.ndjson.recovering', 'hook-outcomes-pending.ndjson', 'hook-outcomes-pending.ndjson.recovering']) {
+    for (const name of ['fail-open-pending.ndjson', 'fail-open-pending.ndjson.recovering', 'hook-outcomes-pending.ndjson', 'hook-outcomes-pending.ndjson.recovering', 'hook-answers-pending.ndjson', 'hook-answers-pending.ndjson.recovering']) {
       const filename = path.join(this.data, name);
       try {
         const stat = fs.lstatSync(filename);
@@ -110,7 +110,7 @@ class HealthTracker {
         const lines = fs.readFileSync(filename, 'utf8').split('\n').filter(Boolean);
         for (const line of lines.slice(-MAX_RECORDS)) {
           let meta; try { meta = JSON.parse(line); } catch { continue; }
-          this.record({...meta, failOpen: meta.hookOutcome !== 'deny', cause: meta.reasonCode, source: 'pending'});
+          this.record({...meta, failOpen: !['deny', 'ask'].includes(meta.hookOutcome), cause: meta.reasonCode, source: 'pending'});
         }
       } catch { /* A missing or unreadable recovery queue is not a zero claim. */ }
     }

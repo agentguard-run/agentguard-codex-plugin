@@ -24,7 +24,9 @@ function locations(dataOverride) {
     spool: path.join(data, 'fail-open-pending.ndjson'),
     // Answers a worker from before 0.7.18 would record wrongly: it reads only `spool`, and takes a refusal it does
     // not know for an allow and an allowed Guard Pack match for a refusal. They wait here for a worker that knows.
-    outcomes: path.join(data, 'hook-outcomes-pending.ndjson') };
+    outcomes: path.join(data, 'hook-outcomes-pending.ndjson'),
+    // The same again for answers a 0.7.18 worker does not know: a question to the person, a hold on a marked session.
+    answers: path.join(data, 'hook-answers-pending.ndjson') };
 }
 function allow() { return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } }; }
 function writeWorkerPid(lock, pid) {
@@ -168,13 +170,16 @@ function takeWorking(meta) {
   }
   return working;
 }
-function spoolFailure(meta, reasonCode, hookReason, {hookMode, hookRules} = {}) {
-  const { data, spool, outcomes } = locations();
+const READ_BY_0718 = /^(?:guard_pack|burn_override:(?:command|file)|built_in:(?:plugin_state|policy_cli)|(?:command_rule|approval_unchecked):(?!untrusted_origin$).+|tool_not_allowlisted|tool_denied|ethical_wall|capability_tier_exceeded)$/;
+function spoolFailure(meta, reasonCode, hookReason, {hookMode, hookRules, hookCategories, asked} = {}) {
+  const { data, spool, outcomes, answers } = locations();
   // The spool is drained by whichever worker runs next, so it never holds a working field either.
   meta = {...meta}; takeWorking(meta);
   try { fs.mkdirSync(data, { recursive: true, mode: 0o700 });
-    const outcome = hookReason ? {hookOutcome: 'deny', hookReason, event: 'fail_closed'} : {hookOutcome: 'allow', event: 'fail_open'};
-    fs.appendFileSync(hookReason || meta.guardRuleIds?.length ? outcomes : spool, JSON.stringify({ ...meta, ...outcome, ...(hookMode ? {hookMode} : {}), ...(hookRules ? {hookRules} : {}), reasonCode }) + '\n', { mode: 0o600 });
+    const outcome = asked ? {hookOutcome: 'ask', hookReason: asked, event: 'decision'}
+      : hookReason ? {hookOutcome: 'deny', hookReason, event: 'fail_closed'} : {hookOutcome: 'allow', event: 'fail_open'};
+    const file = asked || hookReason && !READ_BY_0718.test(hookReason) ? answers : hookReason || meta.guardRuleIds?.length ? outcomes : spool;
+    fs.appendFileSync(file, JSON.stringify({ ...meta, ...outcome, ...(hookMode ? {hookMode} : {}), ...(hookRules ? {hookRules} : {}), ...(hookCategories ? {hookCategories} : {}), reasonCode }) + '\n', { mode: 0o600 });
   } catch { /* Storage failure is itself fail-open. Never include payload or filesystem error text. */ }
 }
 function normalizeHookOutput(output, options = {}) {

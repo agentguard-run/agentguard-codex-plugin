@@ -1,6 +1,8 @@
 'use strict';
 const {readPolicy} = require('./policy-file.cjs');
-const HOST_LIMIT_MS = Object.freeze({burn: 2000, spend: 5000, receipt: 2000});
+// The spend gate answers by itself within a few seconds; the rest of its limit is room for a machine that is slow to
+// start or schedule it. A host runs the call when a hook passes its limit.
+const HOST_LIMIT_MS = Object.freeze({burn: 2000, spend: 15000, receipt: 2000});
 const HOST_TIMEOUT_MS = HOST_LIMIT_MS.burn;
 const DEFAULT_WARM_MS = 250;
 const MIN_WARM_MS = 250;
@@ -21,7 +23,7 @@ function warmBudget(data, gate) {
 }
 // Absolute time, including the part of the host limit already spent in Node.
 function hookDeadline(gate, startedAt, now, budget) {
-  const reserve = gate === 'spend' ? 800 : 100;
+  const reserve = gate === 'spend' ? 5000 : 100;
   return Math.min(now + budget, startedAt + HOST_LIMIT_MS[gate] - reserve);
 }
 module.exports = {DEFAULT_WARM_MS, MIN_WARM_MS, COLD_MS, LAUNCH_MS, HOST_TIMEOUT_MS, MAX_WARM_MS,
