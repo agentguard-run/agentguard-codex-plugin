@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const {minimumCapability, allow, deny, stopDeny, ask, locations, SPAWN, ownerCommandPrefix} = require('./common.cjs');
+const {minimumCapability, allow, deny, stopDeny, ask, locations, SPAWN, ownerCommandPrefix, commandHold, unscannedHold} = require('./common.cjs');
 const origin = require('./untrusted-origin.cjs');
 const {guardResult} = require('./guard-pack.cjs');
 const limits = require('./limit-fallback.cjs');
@@ -33,6 +33,9 @@ function scanGuard(meta, rules, mode) {
 }
 function failureGuard(meta) {
   return scanGuard(meta, {}, meta.gate === 'receipt' ? 'shadow' : 'enforce');
+}
+function commandScanNeedsHold(mode, scan, definiteStop) {
+  return mode === 'enforce' && commandHold(scan) && !definiteStop;
 }
 // Validate the scan before looking at the file that controls Burn overrides.
 function localDecision(meta, {config, mode, burnActive}) {
@@ -165,15 +168,30 @@ function originBlock(meta, tool) {
   const prefix = ownerCommandPrefix({data: locations().data, host: meta.host});
   return refuse(origin.REASON, meta.host === 'claude-code' ? origin.originClaudeBlockText(tool, prefix) : origin.originCodexBlockText(tool, prefix), stopDeny);
 }
+function diskPolicy(meta) {
+  const {policyState, policyMode} = require('./policy-state.cjs');
+  const state = policyState(locations().data, meta.sessionId);
+  return {...state, mode: policyMode(state.config, state.license)};
+}
+function unscannedFallback(meta, reason, digestKeyFault) {
+  try { if (diskPolicy(meta).mode === 'enforce') return unscannedHold(meta, reason, digestKeyFault); }
+  catch { /* Unreadable policy uses shadow. */ }
+  return admit();
+}
 function spendFallback(meta, seen) {
   if (SPAWN.has(meta.toolName)) return admit();
-  if (meta.commandScanFailed) return guardFallback(meta);
+  const hold = seen?.commandScanHold ?? meta.commandScanHold;
+  if (meta.commandScanFailed && !commandHold(hold)) return guardFallback(meta);
   let state;
   try { state = require('./policy-state.cjs').policyState(locations().data, meta.sessionId); }
   catch { return guardFallback(meta); }
   try {
     const {policyMode} = require('./policy-state.cjs'), hookMode = policyMode(state.config, state.license);
-    return {...policyFallback(meta, state, hookMode, seen), hookMode};
+    if (meta.commandScanFailed) {
+      return commandScanNeedsHold(hookMode, hold, failureGuard(meta).stop) ? {...unscannedHold(meta, hold), cause: hold} : guardFallback(meta);
+    }
+    return {...policyFallback(meta, state, hookMode, seen, hold), hookMode,
+      ...(commandHold(hold) && hookMode === 'shadow' ? {commandScanHoldConsidered: meta.requestId} : {})};
   }
   catch { return {...guardFallback(meta), cause: 'hook_internal_error'}; }
 }
@@ -182,7 +200,7 @@ function priced(caps, actor, cents) {
   try { windows = limits.chargeWindows(caps, actor); } catch { /* The call still counts toward the session. */ }
   return {cents, actor, windows};
 }
-function policyFallback(meta, {config, license}, mode, seen) {
+function policyFallback(meta, {config, license}, mode, seen, scan) {
   const local = localDecision(meta, {config, mode});
   const {command, askRule, guard, overrideAttempt, capability, requiredCapability, unitCostCents} = local;
   let {reason} = local, hold = null;
@@ -214,7 +232,10 @@ function policyFallback(meta, {config, license}, mode, seen) {
   if (approval && !(below && claude)) return said(refuse('approval_unchecked:' + approval, unchecked));
   if (hold && !reason && !(below && claude)) return said(refuse('approval_unchecked:' + origin.REASON, `${origin.originAskText(hold.tool)} ${unchecked}`));
   if (open.length) return said(refuse('approval_unchecked:' + open[0], [...open.map(id => limits.TEXT[id]), 'This call is held.'].join(' ')));
-  if (!reason && !below) return said(admit(guard));
+  if (!reason && !below) {
+    if (commandScanNeedsHold(mode, scan)) return {...unscannedHold(meta, scan), cause: scan};
+    return said(admit(guard));
+  }
   if (reason && reason === overrideAttempt) return said(refuse(reason, overrideRefusal(meta.host), stopDeny));
   const reasons = [reason ?? below, ...guardReasons(guard), ...scanReasons(meta)];
   if (license.reason) reasons.unshift(license.reason);
@@ -255,4 +276,4 @@ async function launchFallback(meta, seen, {transcriptPath, workingDirectory, ...
   }
   return said(refuse('approval_unchecked:' + id, `${why.join(' ')} This launch is held.`));
 }
-module.exports = {localDecision, failureGuard, askRuleLead, burnEnforcing, overrideRefusal, guardReasons, scanReasons, builtInExplanation, spendFallback, launchFallback, saveMark, callActor, activeCaps, teamCapText};
+module.exports = {localDecision, failureGuard, commandScanNeedsHold, unscannedFallback, askRuleLead, burnEnforcing, overrideRefusal, guardReasons, scanReasons, builtInExplanation, spendFallback, launchFallback, saveMark, callActor, activeCaps, teamCapText};

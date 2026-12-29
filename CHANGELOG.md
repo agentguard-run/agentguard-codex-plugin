@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.22 (2026-12-29)
+
+- The spend gate reads more of a tool call. In enforce mode it can stop calls that match a blocking owner rule or a built-in stop.
+- In enforce mode AgentGuard holds calls it cannot read. It can also hold shell commands that are too long to check or have substitutions nested too deeply to check. In shadow mode AgentGuard can warn about rule matches. The ledger records the reason when it can be written.
+
 ## 0.7.21 (2026-12-28)
 
 If you use AgentGuard in Codex, update.

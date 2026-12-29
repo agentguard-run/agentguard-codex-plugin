@@ -98,6 +98,19 @@ async function verdict(rows, options) {
   } finally { s.cleanup(); }
 }
 
+// The signing library throws on a row it cannot read at all (one with no signature). For this comparison that is
+// "not valid": it is never an accept. Found Dec 29 2026 when a cloud run drew that ledger (seed 2019289052).
+const libraryAccepts = rows => sdk.verifyChain(rows, publicKey).then(result => result.ok === true, () => false);
+
+test('a ledger whose first row lost its signature and whose last row is not a row is refused at the start', async () => {
+  const rows = await chain(11);
+  MUTATIONS.notARow.apply(rows, rows.length - 1);
+  MUTATIONS.signatureOfAnotherRow.apply(rows, 0);
+  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(rows[0])), 'signature'), false, 'the first row has no signature on disk');
+  assert.equal(await libraryAccepts(rows), false);
+  for (const headSignatures of [1, 2, 4, 8]) assert.equal(await verdict(rows, {headSignatures}), 'start');
+});
+
 test('S1 to S3: 1,000 generated ledgers, each with at most two changes, against the signing library', async () => {
   const names = Object.keys(MUTATIONS);
   const seen = {start: 0, background: 0, accepted: 0};
@@ -113,7 +126,7 @@ test('S1 to S3: 1,000 generated ledgers, each with at most two changes, against 
         try { MUTATIONS[name].apply(rows, index); } catch (error) { if (!(error instanceof TypeError)) throw error; }
         if (MUTATIONS[name].content && JSON.stringify(rows) !== before) content = true;
       }
-      const library = (await sdk.verifyChain(rows, publicKey)).ok === true;
+      const library = await libraryAccepts(rows);
       const ours = await verdict(rows, {headSignatures});
       seen[ours]++;
       // S1 and S2: the worker and the signing library agree on every ledger.

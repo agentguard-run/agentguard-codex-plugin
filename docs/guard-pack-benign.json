@@ -2,7 +2,7 @@
   "corpus_size": 356,
   "unique_commands": 356,
   "match_count": 0,
-  "date": "2026-12-28T15:27:23.816Z",
+  "date": "2026-12-29T15:22:37.640Z",
   "node": "v22.24.0",
   "machine": {
     "platform": "darwin",
@@ -10,7 +10,7 @@
     "cpu": "Apple M2 Max"
   },
   "corpus_sha256": "b2dca4e79ab1bd7f9a1a6d2b2037372254f87ba0051356664c7ec9f015ba447a",
-  "rulepack_sha256": "99035459f94abb83e2a5558b6da780d2bec596a08be36f74724abe11cf964d92",
+  "rulepack_sha256": "079908b7d68af5bbec7aa6db57e3b10d47abb701fa3cb9a9aae8db91e6af038b",
   "dangerous_rules_sha256": "f9f14c841174a89d4e4d06b6aa6522bba7b534c0e052c9cc3037df2a066ee093",
   "scope": "Static command strings scanned locally; no commands executed. Git reset examples use an explicit feature-branch context.",
   "matches": []

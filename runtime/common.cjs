@@ -32,7 +32,24 @@ function locations(dataOverride) {
     limits: path.join(data, 'hook-limits-pending.ndjson') };
 }
 const QUEUES = Object.freeze(['fail-open-pending.ndjson', 'hook-outcomes-pending.ndjson', 'hook-answers-pending.ndjson', 'hook-limits-pending.ndjson'].flatMap(name => [name, name + '.recovering']));
-const QUEUE_FORMAT = 1;
+const QUEUE_FORMAT = 2;
+const UNSCANNED_INPUT = 'unscanned_call:input';
+const UNSCANNED_DEPTH = 'unscanned_call:depth';
+const UNSCANNED_DIGEST = 'unscanned_call:digest_key';
+const UNSCANNED_LONG_COMMAND = 'unscanned_call:command_too_long';
+const UNSCANNED_COMMAND_DEPTH = 'unscanned_call:command_depth';
+const UNSCANNED_INTERNAL = 'unscanned_call:internal';
+function commandHoldReason(check) {
+  if (check.length) return UNSCANNED_LONG_COMMAND;
+  if (check.depth) return UNSCANNED_COMMAND_DEPTH;
+}
+function commandHold(reason) {
+  return reason === UNSCANNED_LONG_COMMAND || reason === UNSCANNED_COMMAND_DEPTH;
+}
+function unscannedReason(reason) {
+  return reason === UNSCANNED_INPUT || reason === UNSCANNED_DEPTH || reason === UNSCANNED_DIGEST ||
+    commandHold(reason) || reason === UNSCANNED_INTERNAL;
+}
 function allow() { return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } }; }
 function writeWorkerPid(lock, pid) {
   const temporary = `${lock}.${process.pid}.${crypto.randomUUID()}`;
@@ -50,6 +67,9 @@ function stopDeny(text) { return { hookSpecificOutput: { hookEventName: 'PreTool
 function ask(reason) { return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: String(reason).replace(/\r/g, '').slice(0, STOP_TEXT_LIMIT) } }; }
 function identifier(value, fallback = 'unknown') {
   return typeof value === 'string' && /^[A-Za-z0-9_.:@/-]{1,256}$/.test(value) ? value : fallback;
+}
+function ownerTerminalFallback(command) {
+  return `In your own terminal, set PLUGIN_DATA to the session's data folder in Codex. In Claude Code, clear PLUGIN_DATA and set CLAUDE_PLUGIN_DATA to that folder. Then run node runtime/policy-cli.cjs ${command} from the installed AgentGuard folder.`;
 }
 const OWNER_FALLBACK = "In your own terminal, run policy-cli.cjs pending from this plugin's runtime folder with this session's data folder.";
 // Control characters, line separators and text direction overrides: a path that holds one is never printed as a command.
@@ -78,6 +98,43 @@ function ownerCommandPrefix(options = {}) {
   const assign = host === 'claude-code' ? `PLUGIN_DATA= CLAUDE_PLUGIN_DATA=${quotedData}` : `PLUGIN_DATA=${quotedData}`;
   return `${assign} node ${quotedCli}`;
 }
+function unscannedHold(meta, reason, digestKeyFault) {
+  let text;
+  if (reason === UNSCANNED_DIGEST) {
+    const prefix = ownerCommandPrefix({host: meta.host});
+    const create = digestKeyFault === 'create';
+    const why = digestKeyFault === 'read' ? 'it could not read digest-key.hex'
+      : create ? 'it could not create digest-key.hex'
+      : digestKeyFault === 'directory' ? 'digest-key.hex is a directory'
+      : 'digest-key.hex is damaged';
+    const step = prefix && prefix.length < 1750
+      ? `${create ? 'Once the AgentGuard data folder is writable and has free space, run' : 'Run'} ${prefix} repair-digest-key in your own terminal.`
+      : `${create ? 'Make sure the AgentGuard data folder is writable and has free space. ' : ''}${ownerTerminalFallback('repair-digest-key')}`;
+    text = `AgentGuard held this call because ${why}. ${step}`;
+  } else if (reason === UNSCANNED_LONG_COMMAND) {
+    text = 'AgentGuard held this call because the shell command is too long to check. Put the content in a file with the edit tool and run a shorter command.';
+  } else if (reason === UNSCANNED_COMMAND_DEPTH) {
+    text = 'AgentGuard held this call because the shell command is nested too deeply to check. Split it into simpler commands.';
+  } else if (reason === UNSCANNED_INTERNAL) {
+    text = 'AgentGuard held this call because of an internal error. Contact AgentGuard support at https://agentguard.run/help.';
+  } else {
+    const why = reason === UNSCANNED_DEPTH ? 'its input is nested too deeply to check' : 'its input could not be read';
+    text = `AgentGuard held this call because ${why}. Send the call in a simpler form.`;
+  }
+  return {output: deny(text), hookMode: 'enforce', hookReason: reason};
+}
+function envelopeMetadata(raw, gate) {
+  const {host, sessionId} = hostContext();
+  return {schema: 'agentguard.codex.v1', host, requestId: crypto.randomUUID(), gate,
+    toolName: identifier(raw?.tool_name), toolUseId: identifier(raw?.tool_use_id, crypto.randomUUID()),
+    sessionId: identifier(raw?.session_id, sessionId ?? 'unknown'), startedAt: new Date().toISOString()};
+}
+function stringifyInput(value) {
+  try { return JSON.stringify(value); } catch (error) {
+    if (error instanceof RangeError && /call stack/i.test(error.message)) throw new Error(UNSCANNED_DEPTH);
+    throw error;
+  }
+}
 function outcomeSuccess(raw, toolName) {
   if (hostContext().host === 'claude-code' && raw.hook_event_name === 'PostToolUseFailure') return false;
   const response = raw.tool_response;
@@ -90,24 +147,29 @@ function outcomeSuccess(raw, toolName) {
   if (toolName === 'Bash' && typeof response === 'string') return null;
   return true;
 }
-function metadata(raw, gate) {
+function metadata(raw, gate, envelope = envelopeMetadata(raw, gate)) {
+  const {startedAt, ...identity} = envelope;
+  const {toolName, sessionId} = identity;
+  const spend = gate === 'spend' && !SPAWN.has(toolName);
+  const guarded = spend || gate === 'burn' && SPAWN.has(toolName);
+  const commandCheck = spend ? {} : undefined;
   const caller = require('./launch-policy.cjs').lineage(raw, hostContext().host);
-  const input = JSON.stringify(raw.tool_input ?? {});
+  const input = stringifyInput(raw.tool_input ?? {});
   const response = raw.tool_response;
   // A failure's error text is counted in memory, never retained in metadata.
-  const output = JSON.stringify(hostContext().host === 'claude-code' && raw.hook_event_name === 'PostToolUseFailure' ? raw.error ?? null : response ?? null);
-  const toolName = identifier(raw.tool_name);
-  const guard = gate === 'spend' && !SPAWN.has(toolName) || gate === 'burn' && SPAWN.has(toolName)
-    ? require('./guard-pack.cjs').scanGuardPack(toolName, raw.tool_input, {cwd: raw.cwd}) : {ruleIds: []};
+  const output = stringifyInput(hostContext().host === 'claude-code' && raw.hook_event_name === 'PostToolUseFailure' ? raw.error ?? null : response ?? null);
+  const {scanGuardPack, addedShellText} = require('./guard-pack.cjs');
+  const guard = guarded ? scanGuardPack(toolName, raw.tool_input, {cwd: raw.cwd, commandCheck, published: true}) : {ruleIds: []};
+  let widerGuard = guard;
+  if (spend && (guard.reason === 'guard_scan_incomplete' || addedShellText(toolName, raw.tool_input))) {
+    try { widerGuard = scanGuardPack(toolName, raw.tool_input, {cwd: raw.cwd, commandCheck}); }
+    catch { widerGuard = {ruleIds: [], reason: 'guard_scan_incomplete'}; }
+  }
   let commands = {}, page, policyConfig;
-  if (gate === 'spend' && !SPAWN.has(toolName)) {
+  if (spend) {
     try {
-      const sessionId = identifier(raw.session_id, hostContext().sessionId ?? 'unknown');
       const {config} = require('./policy-state.cjs').policyState(locations().data, sessionId);
       policyConfig = config;
-      // The session transcript is protected too: it is the record the
-      // untrusted-origin check reads to tell the owner's prompts from others'.
-      commands = require('./command-policy.cjs').scanCommands(config, toolName, raw.tool_input, {cwd: raw.cwd, workspace: process.env.CLAUDE_PROJECT_DIR, transcriptPath: raw.transcript_path});
       if (config.guardPack?.rules?.GP020 && config.guardPack.rules.GP020 !== 'off') {
         const scanner = require('./page-guard.cjs');
         page = scanner.scan(toolName, raw.tool_input, {cwd: raw.cwd, threshold: config.guardPack.pageGuard?.internalLinkThreshold ?? 3, remote: raw.tool_target_is_remote === true});
@@ -116,12 +178,16 @@ function metadata(raw, gate) {
           if (page.triggered) guard.ruleIds.push('GP020');
         }
       }
+      // The session transcript is protected too: it is the record the
+      // untrusted-origin check reads to tell the owner's prompts from others'.
+      commands = require('./command-policy.cjs').scanCommands(config, toolName, raw.tool_input, {commandCheck, guard, widerGuard,
+        cwd: raw.cwd, workspace: process.env.CLAUDE_PROJECT_DIR, transcriptPath: raw.transcript_path});
     } catch { commands = {commandScanFailed: true}; }
   }
   // Untrusted-origin evidence: every result, every gated call, and launches.
   const evidence = gate === 'receipt' || (gate === 'spend' ? !SPAWN.has(toolName) : gate === 'burn' && SPAWN.has(toolName)) ? originEvidence(raw, gate, toolName, policyConfig) : {};
-  return require('./page-guard.cjs').attach({ ...commands, ...evidence, ...(page ? {pageGuard: page.meta} : {}), schema: 'agentguard.codex.v1', host: hostContext().host, requestId: crypto.randomUUID(), gate, toolName,
-    toolUseId: identifier(raw.tool_use_id, crypto.randomUUID()), sessionId: identifier(raw.session_id, hostContext().sessionId ?? 'unknown'),
+  const commandScanHold = commandCheck && commandHoldReason(commandCheck);
+  return require('./page-guard.cjs').attach({ ...commands, ...evidence, ...(page ? {pageGuard: page.meta} : {}), ...identity,
     ...(raw.agent_id ? { agentId: identifier(raw.agent_id) } : {}),
     agent_id: caller.callerId, agent_type: caller.callerType, depth: caller.depth === null ? null : caller.depth - 1,
     parent_agent_id: caller.parentAgentId,
@@ -136,7 +202,8 @@ function metadata(raw, gate) {
     ...(hostContext().host === 'codex' && raw.agent_id === undefined && require('./model-switch.cjs').modelId(raw.model) ? {observedModel: raw.model} : {}),
     ...(guard.ruleIds.length ? {guardRuleIds: guard.ruleIds} : {}),
     ...(guard.reason ? {guardScanReason: guard.reason} : {}),
-    startedAt: new Date().toISOString(),
+    startedAt,
+    ...(commandScanHold ? {commandScanHold} : {}),
     ...(gate === 'receipt' ? { outputBytes: Buffer.byteLength(output),
       ...(SPAWN.has(toolName) && spawnedAgentId(response) ? {spawned_agent_id: spawnedAgentId(response)} : {}),
       success: outcomeSuccess(raw, toolName),
@@ -182,14 +249,17 @@ function spoolFailure(meta, reasonCode, hookReason, {hookMode, hookRules, hookCa
   const { data, spool, outcomes, answers, limits } = locations();
   // The spool is drained by whichever worker runs next, so it never holds a working field either.
   meta = {...meta}; takeWorking(meta);
+  delete meta.commandScanHold;
   try { fs.mkdirSync(data, { recursive: true, mode: 0o700 });
     const outcome = asked ? {hookOutcome: 'ask', hookReason: asked, event: 'decision'}
       : hookReason ? {hookOutcome: 'deny', hookReason, event: 'fail_closed'} : {hookOutcome: 'allow', event: 'fail_open'};
-    const recent = meta.gate === 'burn' && (asked || hookReason) || hookCharge || hookBurnReceipt || NEW_IN_0720.test(asked ?? hookReason ?? '');
+    const held = unscannedReason(hookReason);
+    const recent = held || meta.gate === 'burn' && (asked || hookReason) || hookCharge || hookBurnReceipt || NEW_IN_0720.test(asked ?? hookReason ?? '');
     const file = recent ? limits : asked || hookReason && !READ_BY_0718.test(hookReason) ? answers : hookReason || meta.guardRuleIds?.length ? outcomes : spool;
     fs.appendFileSync(file, JSON.stringify({ ...meta, ...outcome, ...(hookMode ? {hookMode} : {}), ...(hookRules ? {hookRules} : {}), ...(hookCategories ? {hookCategories} : {}),
-      ...(hookCharge ? {hookCharge} : {}), ...(hookBurnReceipt ? {hookBurnReceipt} : {}), ...(recent ? {format: QUEUE_FORMAT} : {}), reasonCode }) + '\n', { mode: 0o600 });
-  } catch { /* Storage failure is itself fail-open. Never include payload or filesystem error text. */ }
+      ...(hookCharge ? {hookCharge} : {}), ...(hookBurnReceipt ? {hookBurnReceipt} : {}), ...(recent ? {format: held ? QUEUE_FORMAT : 1} : {}), reasonCode }) + '\n', { mode: 0o600 });
+    return true;
+  } catch { return false; /* An audit write failure does not change the answer. */ }
 }
 function normalizeHookOutput(output, options = {}) {
   const specific = output?.hookSpecificOutput;
@@ -414,6 +484,6 @@ function runBurnHook(burn, gateway, meta, transcriptPath, options = {}) {
   }
   return warnings.some(Boolean) ? {systemMessage: warnings.filter(Boolean).join('\n')} : {};
 }
-module.exports = { QUEUES, QUEUE_FORMAT, locations, allow, deny, stopDeny, ask, metadata, identifier, OWNER_FALLBACK, stripControl, shellQuote, ownerCommandPrefix, spoolFailure, writeWorkerPid, SPAWN, WORKING_FIELDS, takeWorking,
+module.exports = { envelopeMetadata, unscannedReason, unscannedHold, commandHold, UNSCANNED_INPUT, UNSCANNED_DEPTH, UNSCANNED_DIGEST, UNSCANNED_INTERNAL, QUEUES, QUEUE_FORMAT, locations, allow, deny, stopDeny, ask, metadata, identifier, OWNER_FALLBACK, stripControl, shellQuote, ownerCommandPrefix, spoolFailure, writeWorkerPid, SPAWN, WORKING_FIELDS, takeWorking,
   hostContext, normalizeHookOutput, outcomeFlow, outcomeSuccess, minimumCapability, matchingExternalBurn, standaloneBurnCommand, runBurnHook,
   claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors, CURSOR_SAVE_MS, CURSOR_SAVE_EVENTS };

@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const {segments, SHELL} = require('./guard-pack.cjs');
+const {segments, SHELL, PUBLISHED_SHELL, COMMAND_FIELDS, PUBLISHED_COMMAND_FIELDS, shellCommandValues, addedShellText, guardResult, mergeGuardMatches} = require('./guard-pack.cjs');
 const {hashPolicy} = require('./org-policy-contract.cjs');
 const {locations} = require('./common.cjs');
 const groups = config => config.commandRuleGroups ?? [config.commandRules ?? []];
@@ -12,6 +12,9 @@ const commandHash = config => hashPolicy(groups(config));
 // words, path depth and filesystem work are all bounded. A bound that drops
 // anything marks the scan incomplete; nothing here may throw into a fail-open.
 const MAX_SCAN_CHARS = 65536, LINE_CAP = 2048, WHOLE_CAP = 4096, MAX_LINES = 4096, MAX_WORDS = 512, MAX_COMPONENTS = 256, MAX_GLOB = 4096, MAX_BRACES = 64, MAX_WILDCARDS = 2, MAX_NESTED = 65536;
+const PATTERN_SCAN_MS = 75;
+const QUANTIFIER = /[+*?{]/;
+const RULE_STRENGTH = {allow: 0, ask: 1, block: 2};
 // Verbs that change policy or approvals are never the agent's to run, on any host.
 const POLICY_VERBS = new Set(['preset', 'set-cap', 'set-depth', 'helper-model', 'block', 'allow', 'push', 'approve', 'quiet', 'benchmark', 'clear-origin']);
 // A move, copy or rename writes its destination and unlinks its source, so
@@ -67,9 +70,26 @@ const unescape = value => value.replace(/\\(.)/g, '$1');
 // And it removes quotes, so a name or a verb split by them is whole once read.
 const unquoted = value => unescape(value).replace(/\$?['"]/g, '');
 const compiled = new Map();
-function regex(pattern) {
-  if (!compiled.has(pattern)) { if (compiled.size > 512) compiled.clear(); compiled.set(pattern, new RegExp(pattern, 'i')); }
-  return compiled.get(pattern);
+function regex(pattern, flags = 'i') {
+  const key = flags + '\0' + pattern;
+  if (!compiled.has(key)) { if (compiled.size > 512) compiled.clear(); compiled.set(key, new RegExp(pattern, flags)); }
+  return compiled.get(key);
+}
+const hasScanTime = scan => scan.deadline === undefined || performance.now() < scan.deadline;
+function patternMatch(pattern, text, scan) {
+  if (!hasScanTime(scan)) return false;
+  if (text.length <= WHOLE_CAP || !QUANTIFIER.test(pattern)) return regex(pattern).test(text) && hasScanTime(scan);
+  // An unanchored RegExp can retry a quantified pattern at every column
+  // inside one synchronous call. Try those start positions explicitly so the
+  // rule's budget can stop between them. Each attempt sees the whole line.
+  scan.deadline ??= performance.now() + scan.allowance;
+  const matcher = regex(pattern, 'iy');
+  for (let at = 0; at <= text.length; at++) {
+    if ((at & 31) === 0 && !hasScanTime(scan)) return false;
+    matcher.lastIndex = at;
+    if (matcher.test(text)) return hasScanTime(scan);
+  }
+  return false;
 }
 function realTarget(target, memo) {
   // Resolve the deepest existing prefix once (canonical case on case-insensitive
@@ -418,10 +438,12 @@ function pageDelete(list, cwd, ctx) {
 }
 function categories(tool, input, options) {
   const found = new Set();
+  const shell = (options.published ? PUBLISHED_SHELL : SHELL).test(tool);
+  const fields = options.published ? PUBLISHED_COMMAND_FIELDS : COMMAND_FIELDS;
   // Shells and arbitrary connector tools can open a network connection even
   // when their names look local. Strict therefore asks for these calls too.
-  if (SHELL.test(tool) || /^(?:mcp[_.]|web|browser|fetch|python|computer)/i.test(tool)) found.add('network');
-  const commands = SHELL.test(tool) ? (typeof input === 'string' ? [input] : [input?.command, input?.cmd, input?.script].flat().filter(value => typeof value === 'string')) : [];
+  if (shell || /^(?:mcp[_.]|web|browser|fetch|python|computer)/i.test(tool)) found.add('network');
+  const commands = shellCommandValues(tool, input, options.published);
   if (/(?:^|[._])(?:deploy(?:_project)?|create_deployment|trigger_deployment)$/.test(tool)) found.add('deploy');
   const base = options.cwd || process.cwd();
   const ctx = {cwd: base, memo: new Map(), globs: new Map(), verdicts: new Map(), forms: 0, incomplete: false};
@@ -440,8 +462,8 @@ function categories(tool, input, options) {
   const override = kind => { burnOverride ??= kind; };
   const lines = commands.map(text => boundedLines(text, ctx));
   let exempt = false, policyInspection = false;
-  const walker = SHELL.test(tool) ? shellWalk() : null;
-  const listWords = new Set(SHELL.test(tool) && input && typeof input === 'object' ? [input.command, input.cmd, input.script].filter(Array.isArray).flat() : []);
+  const walker = shell ? shellWalk() : null;
+  const listWords = new Set(shell && input && typeof input === 'object' ? fields.map(field => input[field]).filter(Array.isArray).flat() : []);
   // Burn's walk over one command's text: a lifting verb is an override, and the install count switch (on, off, or a
   // verb it cannot read) is the person's. Input it could not read whole that names Burn gets the cautious answer.
   const readBurn = text => {
@@ -550,7 +572,7 @@ function categories(tool, input, options) {
     }); };
     // A shell tool that takes its command as a list of words hands them over
     // with no quoting at all: the list is the command's words as they stand.
-    if (SHELL.test(tool)) for (const value of [input?.command, input?.cmd, input?.script]) {
+    if (shell) for (const value of fields.map(field => input?.[field])) {
       if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) continue;
       if (walker) readBurn(shellWords(value));
       else if (burnAttempt(value, 0)) override('command');
@@ -665,26 +687,66 @@ function categories(tool, input, options) {
   }
   return {found, commands, lines, incomplete: ctx.incomplete, builtIn, burnOverride};
 }
-function scanCommands(config, tool, input, options = {}) {
-  const ruleGroups = groups(config);
-  const {found, commands, lines, incomplete, builtIn, burnOverride} = categories(tool, input, {...options, config});
+function commandFacts({found, incomplete, builtIn, burnOverride}) {
   // Category names only, for the untrusted-origin check. The worker drops them
   // from every row it signs.
-  const result = {...(builtIn ? {builtInStop: builtIn} : {}), ...(burnOverride ? {burnOverride} : {}), ...(incomplete ? {commandScanIncomplete: true} : {}),
+  return {...(builtIn ? {builtInStop: builtIn} : {}), ...(burnOverride ? {burnOverride} : {}), ...(incomplete ? {commandScanIncomplete: true} : {}),
     ...(found.size ? {actionCategories: [...found].sort()} : {})};
-  if (!ruleGroups.some(group => group.length)) return result;
-  // Patterns see the whole text (continuations joined) only when it is short;
-  // otherwise each bounded line is tested on its own and the split is recorded.
-  const texts = [];
-  for (const [index, command] of commands.entries()) {
+}
+function ruleTexts(scan, result, published) {
+  return scan.commands.flatMap((command, index) => {
     const joined = command.replace(/\\\r?\n/g, '');
-    if (joined.length <= WHOLE_CAP) texts.push(joined);
-    else { result.commandScanIncomplete = true; texts.push(...lines[index]); }
+    if (joined.length <= WHOLE_CAP) return [joined];
+    result.commandScanIncomplete = true;
+    return published ? scan.lines[index] : joined.slice(0, MAX_SCAN_CHARS).split('\n');
+  });
+}
+function mergeRuleIds(ruleGroups, scan, winners) {
+  const whole = ruleTexts(scan, {}, false);
+  const timedRules = whole.some(line => line.length > WHOLE_CAP)
+    ? ruleGroups.flat().filter(rule => !rule.match && QUANTIFIER.test(rule.pattern)).length : 0;
+  const allowance = PATTERN_SCAN_MS / Math.max(1, timedRules);
+  return ruleGroups.map((group, layer) => {
+    const expanded = group.filter(rule => {
+      if (rule.match) return scan.found.has(rule.match);
+      const budget = {allowance};
+      return whole.some(text => patternMatch(rule.pattern, text, budget));
+    }).at(-1);
+    if (expanded?.action === 'block' && !expanded.allowOnce &&
+        RULE_STRENGTH[expanded.action] > RULE_STRENGTH[winners[layer]?.action ?? 'allow']) return expanded.id;
+    return winners[layer]?.id ?? null;
+  });
+}
+function scanCommands(config, tool, input, options = {}) {
+  const ruleGroups = groups(config);
+  const published = categories(tool, input, {...options, config, published: true});
+  let result = commandFacts(published);
+  let winners;
+  if (ruleGroups.some(group => group.length)) {
+    const texts = ruleTexts(published, result, true);
+    winners = ruleGroups.map(group => group.filter(rule => rule.match ? published.found.has(rule.match)
+      : texts.some(text => regex(rule.pattern).test(text))).at(-1));
+    result.commandPolicyHash = commandHash(config);
+    result.commandRuleIds = winners.map(rule => rule?.id ?? null);
   }
-  return {...result, commandPolicyHash: commandHash(config), commandRuleIds: ruleGroups.map(group => {
-    // Last match wins within a layer. A personal allow cannot weaken Team.
-    return group.filter(rule => rule.match ? found.has(rule.match) : texts.some(text => regex(rule.pattern).test(text))).map(rule => rule.id).at(-1) ?? null;
-  })};
+  const {guard, widerGuard} = options;
+  const guardDecision = guard && guardResult(guard.ruleIds, config.guardPack, 'enforce',
+    guard.reason === 'guard_branch_unknown' ? ['GP003', 'GP004'] : []);
+  // Keep the published scan intact when it already found a refusal or question.
+  if (guardDecision?.stop || guardDecision?.ask || published.builtIn || published.burnOverride ||
+      winners?.some(rule => rule?.action === 'block' || rule?.action === 'ask')) return result;
+
+  // A wider scan can add facts to the existing fields only.
+  try {
+    const wider = addedShellText(tool, input) ? categories(tool, input, {...options, config}) : published;
+    if (wider !== published || result.commandScanIncomplete) {
+      if (winners) result.commandRuleIds = mergeRuleIds(ruleGroups, wider, winners);
+      // A Burn state finding can set both flags. Keep the standalone built-in stop.
+      if (wider.builtIn && !(wider.builtIn === 'plugin_state' && wider.burnOverride)) result = {builtInStop: wider.builtIn, ...result};
+    }
+  } catch { /* Keep the published scan. */ }
+  mergeGuardMatches(guard, widerGuard, config.guardPack);
+  return result;
 }
 function commandResult(config, meta) {
   const ruleGroups = groups(config);
@@ -692,6 +754,9 @@ function commandResult(config, meta) {
   if (meta.commandPolicyHash !== commandHash(config) || !Array.isArray(meta.commandRuleIds) || meta.commandRuleIds.length !== ruleGroups.length) throw new Error('command_policy_changed');
   const matches = meta.commandRuleIds.map((id, index) => id === null ? null : ruleGroups[index].find(rule => rule.id === id));
   if (matches.some((match, index) => !match && meta.commandRuleIds[index] !== null)) throw new Error('command_rule_invalid');
+  return winningCommand(matches);
+}
+function winningCommand(matches) {
   // A website one-use exception cannot relax a hard block in another layer.
   const blocks = matches.filter(rule => rule?.action === 'block');
   if (blocks.length) return blocks.find(rule => !rule.allowOnce) ?? blocks[0];

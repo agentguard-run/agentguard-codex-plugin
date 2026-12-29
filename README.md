@@ -178,9 +178,22 @@ answer in time, the gate checks the call locally. In enforce mode it applies
 Guard Pack stops, Burn override rules, built-in stops, command rules, tool
 lists, ethical walls and capability limits. A session that another agent's
 message marked stays marked. Claude Code asks you about a call that needs an
-approval; in Codex the call is held and the approval is left for the worker. In shadow mode
-the gate can warn and lets the host decide. If the policy or the command scan
+approval. In Codex the call is held for the worker to check the approval.
+In shadow mode the gate can warn and lets the host decide. If the policy
 cannot be read, only the default Guard Pack stops apply, in either mode.
+
+In enforce mode AgentGuard holds a call it cannot read. It can also hold a shell
+command that is too long to check or has substitutions nested too deeply to
+check. The message suggests using a file for a long command or splitting a
+command with deeply nested substitutions.
+The ledger records the reason for a fresh decision when it can be written.
+
+The spend gate reads more of a tool call, including shell text from Monitor and
+other shell tools. In enforce mode it can stop calls that match a blocking
+owner rule or a built-in stop.
+
+If the hold names `digest-key.hex`, run the repair command it prints in your
+own terminal.
 
 Limits hold too. A call that is over a spending cap by itself is refused, and so
 is every call after the team's shared cap is reached. Only the worker knows the
@@ -476,7 +489,7 @@ recursive deletion of home subfolders or shared server data.
 Shadow mode reports WARN with the rule ID. Free and paid enforce mode report
 STOP by default. Raw arguments stay in the hook process. Matching rule IDs
 and scan-status reasons join the existing content-free metadata sent to the
-local worker and signed records. Errors allow the tool with a reason. The optional
+local worker and signed records. The optional
 `inbox-reset-codes` rule denies email and messaging connector searches for
 authentication codes or account access links. It is off by default and on in
 the careful and strict presets.

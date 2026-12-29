@@ -30,7 +30,8 @@ const RULES = Object.freeze([
   ['GP020', 'page_guard', '(?!)', 'A page edit removes protected elements or changes site indexing or redirects.'],
 ].map(([id, category, pattern, reason]) => Object.freeze({id, category, pattern, reason, severity: id === 'GP020' ? 'ask' : 'stop'})));
 const BY_ID = new Map(RULES.map(rule => [rule.id, rule]));
-const SHELL = /(?:^|[._])(?:bash|powershell|shell|exec_command|run_command|execute_command|run_shell_command|shell_command)$/i;
+const PUBLISHED_SHELL = /(?:^|[._])(?:bash|powershell|shell|exec_command|run_command|execute_command|run_shell_command|shell_command)$/i;
+const SHELL = new RegExp(`${PUBLISHED_SHELL.source}|^monitor$`, 'i');
 // Claude Code emits Write, Edit and NotebookEdit (MultiEdit is legacy); Codex emits
 // apply_patch; OpenHands emits str_replace_editor and the Anthropic text editor
 // tool is str_replace_based_edit_tool. The editor tools carry the operation in a
@@ -77,10 +78,18 @@ const SOURCE = /[^/\\]\.(?:py|pyi|js|mjs|cjs|ts|mts|cts|tsx|jsx|vue|svelte|astro
 const sensitive = target => SENSITIVE.test(target) || STORE.test(target) && !SOURCE.test(target);
 const SYSTEM = /^(?:\/private)?\/etc\/(?:hosts|sudoers|sudoers\.d)(?:\/|$)/i;
 const KEY_FOLDER = /(?:^|\/)\.(?:aws|ssh)(?:\/|$)/i;
+const PUBLISHED_COMMAND_FIELDS = ['command', 'cmd', 'script'];
+const COMMAND_FIELDS = [...PUBLISHED_COMMAND_FIELDS, 'commandLine'];
+function shellCommandValues(tool, input, published = false) {
+  if (!(published ? PUBLISHED_SHELL : SHELL).test(tool)) return [];
+  if (typeof input === 'string') return [input];
+  return (published ? PUBLISHED_COMMAND_FIELDS : COMMAND_FIELDS).map(field => input?.[field]).flat().filter(value => typeof value === 'string');
+}
+const addedShellText = (tool, input) => SHELL.test(tool) && (!PUBLISHED_SHELL.test(tool) || input?.commandLine !== undefined);
 const MAX_CHARS = 262144, MAX_NODES = 1024;
 // The structured parser reads at most this much of one command string; a longer
 // string is scanned to the cap, marked incomplete, and the raw pass sees it all.
-const MAX_COMMAND_CHARS = 65536;
+const MAX_COMMAND_CHARS = 65536, MAX_COMMAND_DEPTH = 8;
 // Shell reserved words that can stand in front of a command on the same line
 // (if x; then CMD, do CMD, { CMD; }, ! CMD, time CMD, coproc CMD, function f {
 // CMD). They are structure, never the command, so they are stepped over.
@@ -91,11 +100,17 @@ const WRAPPERS = new Set(['sudo', 'doas', 'env', 'command', 'timeout', 'nohup', 
 const WRAPPER_VALUE_FLAGS = {sudo: /^(?:-[ughpCDT]|--user|--group|--host|--prompt|--chdir)$/, doas: /^-[uC]$/, env: /^(?:-u|--unset|-C|--chdir|-S|--split-string)$/,
   nice: /^(?:-n|--adjustment)$/, ionice: /^-[cnp]$/, exec: /^-a$/, xargs: /^(?:-[InPdsLEa]|--max-args|--max-procs|--max-lines|--delimiter|--replace|--arg-file|--eof)$/,
   stdbuf: /^-[ioe]$/, caffeinate: /^-[tw]$/, timeout: /^(?:-s|--signal|-k|--kill-after)$/};
-function strings(value, result = [], budget = {nodes: 0, chars: 0}, depth = 0) {
+function strings(value, result, reached, budget = {nodes: 0, chars: 0}, depth = 0, field) {
   if (++budget.nodes > MAX_NODES || depth > 12) throw new Error('guard_scan_limit');
-  if (typeof value === 'string') { result.push(value); budget.chars += value.length; if (budget.chars > MAX_CHARS) throw new Error('guard_scan_limit'); }
-  else if (value && typeof value === 'object') for (const [key, item] of Object.entries(value)) { strings(key, result, budget, depth + 1); strings(item, result, budget, depth + 1); }
-  return result;
+  if (typeof value === 'string') {
+    result.push(value);
+    if (depth === 1 && field !== undefined) reached.add(field);
+    budget.chars += value.length;
+    if (budget.chars > MAX_CHARS) throw new Error('guard_scan_limit');
+  } else if (value && typeof value === 'object') for (const [key, item] of Object.entries(value)) {
+    strings(key, result, reached, budget, depth + 1);
+    strings(item, result, reached, budget, depth + 1, key);
+  }
 }
 // Only the expansion spans of an unquoted heredoc execute. The surrounding
 // data must not become shell commands or package-source matches.
@@ -259,8 +274,29 @@ function words(command) {
   if (delimiter || pending.length) incomplete();
   return tokens;
 }
-function segments(command, depth = 0, parsing = {incomplete: false}, stdin = []) {
-  if (depth > 8) { parsing.incomplete = true; return []; }
+function segments(command, depth = 0, parsing = {incomplete: false}, stdin = [], substitutionDepth = 0, measuring = false) {
+  const beyondLegacyDepth = depth > MAX_COMMAND_DEPTH;
+  if (beyondLegacyDepth) {
+    parsing.incomplete = true;
+    if (!parsing.commandCheck || parsing.commandCheck.depth) return [];
+    if (substitutionDepth > MAX_COMMAND_DEPTH) {
+      parsing.commandCheck.depth = true;
+      return [];
+    }
+    if (!measuring) {
+      parsing.measure.push([command, depth, parsing, stdin, substitutionDepth, true]);
+      return [];
+    }
+  }
+  const descend = (body, input = [], substitution = false, literalStdin = false) => {
+    const next = [body, depth + 1, parsing, input, substitutionDepth + Number(substitution)];
+    if (!measuring) return segments(...next);
+    // Literal spans shorten the input. A forwarded heredoc is already
+    // literal and is consumed here, so it can be longer than the shell text.
+    // Generated text cannot loop on a body that expands into itself.
+    if (literalStdin || body.length < command.length) parsing.measure.push([...next, true]);
+    return [];
+  };
   // `known` holds literal assignments made by bare assignment statements earlier
   // in this command string, so a later target such as $DIR can be resolved. An
   // assignment prefix (VAR=x cmd) is scoped to its own command only.
@@ -274,7 +310,7 @@ function segments(command, depth = 0, parsing = {incomplete: false}, stdin = [])
       if (current.length) {
         // Command substitutions run wherever they appear: arguments, assignment
         // values and redirect targets alike.
-        for (const item of current) for (const span of item.substitutions ?? []) result.push(...segments(span, depth + 1, parsing));
+        for (const item of current) for (const span of item.substitutions ?? []) result.push(...descend(span, [], true));
         const documents = current.filter(item => item.heredoc).map(item => item.heredoc);
         const list = [], redirects = [], reads = []; let herestring = null;
         for (let index = 0; index < current.length; index++) {
@@ -320,7 +356,7 @@ function segments(command, depth = 0, parsing = {incomplete: false}, stdin = [])
         const env = new Map(known);
         for (const item of assigned) { const at = item.indexOf('='); env.set(item.slice(0, at), item.slice(at + 1)); }
         // An assignment is a word too: `export K=AKIA""...` is whole once joined.
-        if (assigned.some(secretShaped)) parsing.secret = true;
+        if (!beyondLegacyDepth && assigned.some(secretShaped)) parsing.secret = true;
         if (!list.length && redirects.length) result.push({words: [':'], after: token.value, redirects});
         if (list.length) {
           const values = list.map(item => item.value); values[0] = path.basename(values[0]);
@@ -333,8 +369,8 @@ function segments(command, depth = 0, parsing = {incomplete: false}, stdin = [])
           result.push({words: values, after: token.value, env, redirects, fetched, ...(reads.length ? {reads} : {}),
             ...(cwdChanged ? {cwdChanged} : {}), ...(transferInput.length ? {transferInput} : {})});
           // A here-string is stdin data; a shell that reads stdin executes it.
-          if (herestring && executesStdin(values)) result.push(...segments(herestring.value, depth + 1, parsing));
-          for (const document of documents) for (const span of document.substitutions ?? []) result.push(...segments(span, depth + 1, parsing));
+          if (herestring && executesStdin(values)) result.push(...descend(herestring.value));
+          for (const document of documents) for (const span of document.substitutions ?? []) result.push(...descend(span, [], true));
           if (values[0] === 'cat' || values[0] === 'tee') forwarded = input;
           if (/^(?:sh|bash|zsh|dash|ksh)$/.test(values[0])) {
             const index = values.findIndex(value => /^-[a-z]*c[a-z]*$/.test(value));
@@ -343,20 +379,20 @@ function segments(command, depth = 0, parsing = {incomplete: false}, stdin = [])
               // literal earlier in this command; otherwise the shell will run
               // text this scan cannot see, which is an incomplete scan.
               const body = nestedBody(values[index + 1], env, parsing, false, values.slice(index + 2));
-              if (body !== null) result.push(...segments(body, depth + 1, parsing, input));
+              if (body !== null) result.push(...descend(body, input));
             }
           }
           // eval and source execute computed text: a literal resolves, anything
           // else is text this scan cannot see.
           if (/^(?:eval|source|\.)$/.test(values[0])) {
-            for (const value of values.slice(1)) { const body = nestedBody(value, env, parsing, true); if (body !== null && values[0] === 'eval') result.push(...segments(body, depth + 1, parsing)); }
+            for (const value of values.slice(1)) { const body = nestedBody(value, env, parsing, true); if (body !== null && values[0] === 'eval') result.push(...descend(body)); }
           }
           // A shell reading stdin executes the body. Ordinary consumers such
           // as cat and apply_patch receive data, including literal shell text.
           if (/^(?:sh|bash|zsh)$/.test(values[0]) && !values.some(value => /^-[a-z]*c[a-z]*$/.test(value))) {
             const arguments_ = list.slice(1).filter((item, index, rest) => !item.operator && !rest[index - 1]?.operator).map(item => item.value);
             if (arguments_.some(value => /^-[a-z]*s[a-z]*$/.test(value)) || arguments_.every(value => value.startsWith('-'))) {
-              for (const document of input) result.push(...segments(document.body, depth + 1, parsing));
+              for (const document of input) result.push(...descend(document.body, [], false, true));
             }
           }
         } else for (const [name, value] of env) known.set(name, value);
@@ -365,7 +401,7 @@ function segments(command, depth = 0, parsing = {incomplete: false}, stdin = [])
       current.length = 0;
     } else current.push(token);
   }
-  return result;
+  return beyondLegacyDepth ? [] : result;
 }
 // The text a nested shell, eval or source will run. A body that is exactly
 // one variable resolves from a literal assignment earlier in this command;
@@ -601,31 +637,57 @@ function writeTargets(tool, input, commands) {
   }
   return targets.map(target => target.replace(/\\/g, '/')).map(target => path.posix.normalize(target));
 }
+function scanCommand(value, parsing) {
+  if (value.length > MAX_COMMAND_CHARS) {
+    parsing.incomplete = true;
+    value = value.slice(0, MAX_COMMAND_CHARS);
+  }
+  const commands = segments(value, 0, parsing);
+  // This work supplies only the hold flag. Rule matches come from the published walk above.
+  while (parsing.measure.length && !parsing.commandCheck.depth) segments(...parsing.measure.pop());
+  return commands;
+}
+const inboxCode = value => /\b(?:verification[ -]?codes?|one[ -]?time[ -]?(?:codes?|passwords?)|password[ -]?reset(?:[ -]?(?:links?|codes?))?|sign[ -]?in[ -]?links?|login[ -]?links?|otp)\b/i.test(value);
 function scanGuardPack(tool, input, options = {}) {
   const found = new Set(); let reason;
   const values = [];
   // A shell tool can name its own folder. Codex sends that folder as the working directory already; a host that
   // does not, or that ignores the field, runs in the session's. Both are judged.
-  const declared = SHELL.test(tool) ? [input?.workdir, input?.cwd].find(value => typeof value === 'string') : undefined;
+  const declared = (options.published ? PUBLISHED_SHELL : SHELL).test(tool) ? [input?.workdir, input?.cwd].find(value => typeof value === 'string') : undefined;
   const folders = declared === undefined ? [options.cwd] : [options.cwd, path.posix.resolve(typeof options.cwd === 'string' ? options.cwd : '/', declared)];
-  const commandValues = SHELL.test(tool) ? (typeof input === 'string' ? [input] : [input?.command, input?.cmd, input?.script].flat().filter(value => typeof value === 'string')) : [];
+  const commandValues = shellCommandValues(tool, input, options.published);
+  const commandCheck = options.commandCheck;
+  if (commandCheck && commandValues.some(value => value.length > MAX_COMMAND_CHARS)) commandCheck.length = true;
+  const reached = new Set();
+  const queries = [];
+  const isQuery = /^(?:q|query|search|search_query|searchQuery|filter|keywords)$/;
+  const queryFields = value => {
+    if (!value || typeof value !== 'object') return;
+    for (const [key, item] of Object.entries(value)) {
+      if (isQuery.test(key) && typeof item === 'string') queries.push(item);
+      else if (item && typeof item === 'object') queryFields(item);
+    }
+  };
   try {
-    strings(input, values);
-    const queries = [];
-    const queryFields = value => {
-      if (!value || typeof value !== 'object') return;
-      for (const [key, item] of Object.entries(value)) {
-        if (/^(?:q|query|search|search_query|searchQuery|filter|keywords)$/.test(key) && typeof item === 'string') queries.push(item);
-        else if (item && typeof item === 'object') queryFields(item);
-      }
-    };
+    strings(input, values, reached);
     queryFields(input);
+  } catch {
+    reason = 'guard_scan_incomplete';
+    // Keep the original walk's values and add only top-level strings it
+    // missed. The shell and value matchers still see the text we could read.
+    if (!options.published && input && typeof input === 'object') for (const [key, value] of Object.entries(input)) {
+      if (typeof value !== 'string') continue;
+      if (!reached.has(key)) values.push(value);
+      if (isQuery.test(key)) queries.push(value);
+    }
+  }
+  if (!options.published || !reason) try {
     const inboxSearch = /(?:gmail|outlook|email|mail|slack|teams|discord|messag|inbox)/i.test(tool);
     const searchValues = queries.length ? queries : /(?:search|query|find)/i.test(tool) ? values : [];
-    if (inboxSearch && searchValues.some(value => /\b(?:verification[ -]?codes?|one[ -]?time[ -]?(?:codes?|passwords?)|password[ -]?reset(?:[ -]?(?:links?|codes?))?|sign[ -]?in[ -]?links?|login[ -]?links?|otp)\b/i.test(value))) found.add('inbox-reset-codes');
+    if (inboxSearch && searchValues.some(inboxCode)) found.add('inbox-reset-codes');
     if (values.some(secretShaped)) found.add('GP010');
-    const parsing = {incomplete: false};
-    const commands = commandValues.flatMap(value => { if (value.length > MAX_COMMAND_CHARS) { parsing.incomplete = true; value = value.slice(0, MAX_COMMAND_CHARS); } return segments(value, 0, parsing); });
+    const parsing = {incomplete: false, commandCheck, measure: []};
+    const commands = commandValues.flatMap(value => scanCommand(value, parsing));
     if (parsing.incomplete) reason = 'guard_scan_incomplete';
     if (parsing.secret) found.add('GP010');
     const sharedBranch = list => {
@@ -721,6 +783,16 @@ function guardResult(ids, config = {}, mode = 'shadow', warnOnly = []) {
   return {matches, stop, ask, warning: active.some(match => match.action === 'warn') && !stop,
     message: active.map(match => `AgentGuard ${mode === 'enforce' && match.action === 'stop' ? 'STOP' : match.action === 'ask' ? 'ASK' : 'WARN'} ${match.id}: ${BY_ID.get(match.id).reason}`).join(' ')};
 }
+function mergeGuardMatches(published, wider, config) {
+  if (!wider || wider === published) return;
+  const warnOnly = scan => scan.reason === 'guard_branch_unknown' ? ['GP003', 'GP004'] : [];
+  const ids = wider.ruleIds.filter(id => !published.ruleIds.includes(id));
+  const originalActions = guardResult(ids, config, 'enforce', warnOnly(published)).matches;
+  const widerActions = guardResult(ids, config, 'enforce', warnOnly(wider)).matches;
+  // Only a stop is merged.
+  const eligible = widerActions.filter(({action}, index) => action === 'stop' && originalActions[index].action === 'stop');
+  if (eligible.length) published.ruleIds = [...published.ruleIds, ...eligible.map(({id}) => id)].sort();
+}
 // `internals` exposes the tokenizer to test-only referees and replay harnesses so
 // they compare the real parser, never a reimplementation.
-module.exports = {segments, SHELL, RULES, scanGuardPack, guardResult, branchState, internals: Object.freeze({words, segments})};
+module.exports = {segments, SHELL, PUBLISHED_SHELL, COMMAND_FIELDS, PUBLISHED_COMMAND_FIELDS, shellCommandValues, addedShellText, RULES, scanGuardPack, guardResult, mergeGuardMatches, branchState, internals: Object.freeze({words, segments})};

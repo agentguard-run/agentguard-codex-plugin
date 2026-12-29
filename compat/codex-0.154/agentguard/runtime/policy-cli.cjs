@@ -105,6 +105,14 @@ async function run(argv, options = {}) {
     require('./upgrade-moments.cjs').dismiss(agHome);
     return 'Quiet is on. STOP upgrade lines, monthly Burn summaries and version announcements are dismissed permanently on this machine.';
   }
+  if (command === 'repair-digest-key' && !args.length) {
+    try {
+      const repaired = require('./digest-key.cjs').repairDigestKey(data);
+      return repaired ? 'AgentGuard repaired digest-key.hex.' : 'AgentGuard checked digest-key.hex. It is valid.';
+    } catch (error) {
+      throw new Error('AgentGuard could not repair digest-key.hex. Check that its data folder is writable and has free space.', {cause: error});
+    }
+  }
   const before = localPolicy(data);
   if (command === 'show' && !args.length) {
     const shown = describe(require('./policy-state.cjs').policyState(data, sessionId, options));
@@ -237,7 +245,7 @@ async function run(argv, options = {}) {
   } else if (['block', 'allow'].includes(command) && args.length === 1) {
     const pattern = args[0], id = 'command-' + createHash('sha256').update(pattern).digest('hex').slice(0, 16);
     after.commandRules = [...(before.commandRules ?? []).filter(rule => rule.id !== id), {id, pattern, action: command}];
-  } else throw new Error('Use show, preset <name>, set-depth <number|off>, helper-model <tokens> <model> <types> <keep-types|none>, helper-model off, set-cap <dollars> <per_day|per_session>, block <pattern>, allow <pattern>, explain <rule-id>, push, pending, approve <token>, clear-origin <session-id|all>, benchmark on|off <run-id> or quiet on.');
+  } else throw new Error('Use show, preset <name>, set-depth <number|off>, helper-model <tokens> <model> <types> <keep-types|none>, helper-model off, set-cap <dollars> <per_day|per_session>, block <pattern>, allow <pattern>, explain <rule-id>, push, pending, approve <token>, clear-origin <session-id|all>, benchmark on|off <run-id>, repair-digest-key or quiet on.');
   const diff = writePolicy(data, before, after);
   return diff + (['set-depth', 'helper-model'].includes(command) || (command === 'preset' && args[0] === 'copies-ask') ? '\nLaunch settings apply only on this machine.' : require('./license.cjs').configuredKey(before) ? '\nLocal policy updated. Run policy-cli push to sync a Solo policy.' : '');
 }

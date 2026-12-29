@@ -11,10 +11,10 @@ const burn = require('./dependencies.cjs').loadDependency('@agentguard-run/burn'
 const { OwnedLogStore } = require('./owned-log.cjs');
 const {readSessionLicense} = require('./license.cjs');
 const {guardResult, RULES} = require('./guard-pack.cjs');
-const {localDecision, failureGuard, askRuleLead, overrideRefusal, guardReasons, scanReasons, builtInExplanation, callActor, activeCaps, teamCapText} = require('./local-decision.cjs');
+const {localDecision, failureGuard, commandScanNeedsHold, askRuleLead, overrideRefusal, guardReasons, scanReasons, builtInExplanation, callActor, activeCaps, teamCapText} = require('./local-decision.cjs');
 const {policyState, policyMode} = require('./policy-state.cjs');
 const {notifyStop} = require('./notify-stop.cjs');
-const { QUEUE_FORMAT, locations, allow, deny, stopDeny, SPAWN, hostContext, matchingExternalBurn, outcomeFlow, identifier, OWNER_FALLBACK, ownerCommandPrefix, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors } = require('./common.cjs');
+const { QUEUE_FORMAT, locations, allow, deny, stopDeny, SPAWN, hostContext, matchingExternalBurn, outcomeFlow, identifier, OWNER_FALLBACK, ownerCommandPrefix, claudeUsage, claudeCursorFile, readsSubagents, flushClaudeCursors, unscannedReason, unscannedHold, commandHold } = require('./common.cjs');
 // Reading a session for Burn (its tokens, its sub-agents, Burn's pace notes) costs time in proportion to the
 // session. Burn normally waits 250 ms for a running worker. A session whose reading takes longer than
 // SLOW_READ_MS, or one this worker has not read yet whose transcripts are larger than SLOW_SESSION_BYTES, is read
@@ -42,13 +42,19 @@ function requestParts(message) {
   // meta. Either way they leave meta before anything is signed.
   const beside = message.working && typeof message.working === 'object' && !Array.isArray(message.working) ? message.working : {};
   const carried = Object.fromEntries(TRANSIENT.map(key => [key, Object.hasOwn(beside, key) ? beside[key] : meta[key]]));
-  const transient = {categories: carried.actionCategories, evidence: origin.cleanEvidence(carried.originEvidence), model: carried.observedModel, endsAt: message.hookRecords === true && Number.isFinite(message.deadlineMs) ? message.deadlineMs : Infinity};
+  const transient = {categories: carried.actionCategories, evidence: origin.cleanEvidence(carried.originEvidence), model: carried.observedModel,
+    endsAt: message.hookRecords === true && Number.isFinite(message.deadlineMs) ? message.deadlineMs : Infinity};
+  if (meta.gate === 'spend' && !SPAWN.has(meta.toolName)) {
+    transient.commandScanHold = Object.hasOwn(message, 'commandScanHold') ? message.commandScanHold : meta.commandScanHold;
+  }
   for (const key of TRANSIENT) delete meta[key];
+  delete meta.commandScanHold;
   return {meta, transient};
 }
 function withoutTransient(meta) {
   const copy = {...meta};
   for (const key of TRANSIENT) delete copy[key];
+  delete copy.commandScanHold;
   // What a hook's queued row says beside the call. The record's readers refuse a field they do not know.
   for (const key of ['hookOutcome', 'hookReason', 'hookMode', 'hookRules', 'hookCategories', 'hookCharge', 'hookBurnReceipt', 'format']) delete copy[key];
   return copy;
@@ -59,6 +65,10 @@ function withoutTransient(meta) {
 // before 0.7.20 records no price for a call it let run, so the worker finishes its calls as before.
 const answered = transient => transient.endsAt <= Date.now();
 const noAnswer = () => ({transportError: 'worker_timeout'});
+function scanHoldReply(result, hold, requestId) {
+  return hold && result.output?.hookSpecificOutput?.permissionDecision === 'allow'
+    ? {...result, commandScanHoldConsidered: requestId} : result;
+}
 const LAUNCH_QUESTION = /^(?:burn_stop|launch_limits|max_depth|helper_model|untrusted_origin)$/;
 // Only the evidence the hook saved can support its refusal. Do not apply a
 // later policy or look for an approval while recovering a past decision.
@@ -66,6 +76,7 @@ function validDenial(row) {
   const reason = row.hookReason;
   if (typeof reason !== 'string' || reason.length > 'approval_unchecked:'.length + 128) return false;
   if ([row.sessionId, row.toolUseId, row.toolName].some(value => !identifier(value, null)) || !governs(row)) return false;
+  if (unscannedReason(reason)) return row.reasonCode === reason && row.hookMode === 'enforce';
   if (row.gate === 'burn') {
     return ['burn_stop', 'team_cap_reached', origin.REASON].includes(reason) || LAUNCH_QUESTION.test(reason.replace(/^approval_unchecked:/, '')) && reason.startsWith('approval_unchecked:')
       || reason === 'guard_pack' && RULES.some(rule => row.guardRuleIds?.includes(rule.id));
@@ -118,6 +129,9 @@ function savedCharge(row) {
     .map(({scopeKey, window, windowStart}) => ({scopeKey, window, windowStart}))};
 }
 const callKey = meta => JSON.stringify([meta.sessionId, meta.toolUseId]);
+const unscannedKey = (meta, reason) => commandHold(reason) && meta.inputDigest
+  ? JSON.stringify(['unscanned', meta.gate, callKey(meta), meta.toolName, meta.inputDigest, reason])
+  : `unscanned:${meta.gate}:${callKey(meta)}:${meta.requestId}`;
 const governs = meta => meta.gate === 'spend' ? !SPAWN.has(meta.toolName) : meta.gate === 'burn' && SPAWN.has(meta.toolName);
 const CHARGE_FOLD = 2048;
 const burnHome = () => process.env.AGENTGUARD_HOME || path.join(os.homedir(), '.agentguard');
@@ -829,7 +843,25 @@ class Engine {
     try { this.stopNotifier({mode: decision.enforcementMode, stopped: decision.action === 'block', ruleIds, notifyOnStop: config.notifyOnStop ?? true, summary, dataDir: this.loc.data}); }
     catch { /* Desktop notification failure must never change a signed decision. */ }
   }
-  async failure(meta, reasonCode) {
+  async failure(meta, reasonCode, transient, digestKeyFault, context) {
+    if (unscannedReason(reasonCode)) {
+      if (transient && answered(transient)) return noAnswer();
+      const hold = unscannedHold(meta, reasonCode, digestKeyFault);
+      const key = unscannedKey(meta, reasonCode);
+      if (this.failures.has(key)) return {...hold, unscanned: true, recorded: true, cause: reasonCode};
+      const decision = this.basic(meta, 'allow', reasonCode);
+      this.licenseMetadata(decision, context.license, context.mode);
+      if (commandHold(reasonCode)) decision.reasons.push(...scanReasons(meta));
+      decision.action = 'block';
+      decision.plugin.event = 'fail_closed';
+      let recorded = false;
+      try {
+        await this.append(decision);
+        this.failures.add(key);
+        recorded = true;
+      } catch { /* The hook queues this answer if the ledger could not take it. */ }
+      return {...hold, unscanned: true, recorded, cause: reasonCode};
+    }
     const key = `${meta.gate}:${callKey(meta)}`;
     // A policy the worker could not read or validate, or a scan it could not
     // run, falls back to the built-in guard pack at its defaults in enforce:
@@ -857,6 +889,10 @@ class Engine {
   // decision already on record keeps its place, including after a restart.
   rememberRecovered(decision) {
     const meta = decision.plugin, call = callKey(meta), key = `${meta.gate}:${call}`;
+    if (unscannedReason(meta.reasonCode) || unscannedReason(meta.policyReasonCode)) {
+      this.failures.add(unscannedKey(meta, meta.policyReasonCode ?? meta.reasonCode));
+      return;
+    }
     this.failures.add(key);
     if ((meta.event === 'fail_open' && !this.completed.has(key) || meta.reasonCode === 'deferred_ask' && (this.completed.get(key)?.action ?? 'block') === 'block') && governs(meta)) {
       this.pending.set(call, decision);
@@ -878,19 +914,21 @@ class Engine {
     const question = row.hookOutcome === 'ask' ? /^approval_asked:([A-Za-z0-9_./:@-]{1,128})$/.exec(row.hookReason ?? '')?.[1] : undefined;
     const asked = question !== undefined && governs(meta) && (meta.gate === 'spend' || LAUNCH_QUESTION.test(question)), launch = meta.gate === 'burn';
     const mismatch = !denied && !asked && (row.hookOutcome !== 'allow' || Object.hasOwn(row, 'hookReason'));
-    const key = `${meta.gate}:${callKey(meta)}`;
+    const unscanned = unscannedReason(row.reasonCode) && (denied && row.hookReason === row.reasonCode || !mismatch && row.hookOutcome === 'allow');
+    const key = unscanned ? unscannedKey(meta, row.reasonCode) : `${meta.gate}:${callKey(meta)}`;
     if (this.failures.has(key) || asked && this.completed.get(key)?.plugin.reasonCode === 'deferred_ask') return;
     // A worker that finished this call late may have a denial on record. The hook had asked, so the person's answer counts.
     const late = this.completed.get(key), price = !denied && !mismatch && !launch && (!late || late.action === 'block') ? savedCharge(row) : null;
     // A launch the person was asked about is held until they answer, as the worker records it.
-    const decision = this.basic(meta, denied || asked && launch ? 'block' : 'allow', denied ? 'deferred_fail_closed' : asked ? 'deferred_ask' : 'deferred_fail_open');
+    const decision = this.basic(meta, denied || asked && launch ? 'block' : 'allow', unscanned ? row.reasonCode : denied ? 'deferred_fail_closed' : asked ? 'deferred_ask' : 'deferred_fail_open');
     decision.plugin.event = denied ? 'fail_closed' : asked ? 'decision' : 'fail_open';
     // The mode the hook answered in. Only enforce refuses; a row that does not say gets the current mode.
     if (!denied) {
       try { decision.enforcementMode = ['enforce', 'shadow'].includes(row.hookMode) ? row.hookMode : this.context(meta).mode; }
       catch { decision.enforcementMode = 'shadow'; }
     }
-    if (denied || asked) decision.reasons.push(row.hookReason);
+    if ((denied || asked) && !unscanned) decision.reasons.push(row.hookReason);
+    if (unscanned && commandHold(row.reasonCode)) decision.reasons.push(...scanReasons(meta));
     // The same mark the worker puts on a call it asked the person about: an open question, not a plain allow.
     if (asked && launch) decision.plugin.asked = true; else if (asked) decision.plugin.approvalRuleId = question;
     if (launch && identifier(row.hookBurnReceipt, null)) decision.plugin.burnReceiptId = row.hookBurnReceipt;
@@ -951,11 +989,22 @@ class Engine {
     // When the last call arrived: a session is read in a quiet moment (readAt).
     this.lastRequestAt = Date.now();
     const {meta, transient} = requestParts(message);
+    const {unscanned, digestKeyFault} = message;
+    if (Object.hasOwn(message, 'unscanned') && (!unscannedReason(unscanned) || !governs(meta))) return noAnswer();
+    const commandScanHold = transient.commandScanHold;
+    if (commandScanHold !== undefined && (!commandHold(commandScanHold) || meta.gate !== 'spend' || !governs(meta))) return noAnswer();
+    let unscannedContext;
+    if (unscanned) {
+      try { unscannedContext = this.context(meta); } catch { /* The unreadable policy takes the legacy path. */ }
+      if (!unscannedContext) return {output: allow()};
+      if (unscannedContext.mode !== 'enforce') return {output: allow(), commandScanHoldConsidered: meta.requestId};
+    }
     // A prompt only marks or clears the session; it never writes a failure row.
     try { await this.signMark(meta); } catch { /* The mark itself still holds. */ }
     if (meta.gate === 'prompt') return this.prompt(meta, transient.evidence);
     try {
       await this.drainSpool();
+      if (unscanned) return await this.failure(meta, unscanned, transient, digestKeyFault, unscannedContext);
       await this.flushTeamCapsEvents();
       // Never part of this call's decision: a failure leaves the file for the next request.
       try { await this.drainModelSwitches(); } catch { /* Read again at the next request. */ }
@@ -965,18 +1014,40 @@ class Engine {
         finally { await this.observeInbound(meta, transient.evidence); }
       }
       if (meta.gate === 'spend' && SPAWN.has(meta.toolName)) return { output: allow() };
-      // A command scan the hook could not run at all is recorded as exactly that.
-      if (meta.commandScanFailed) return await this.failure(meta, 'scan_incomplete');
-      const previous = this.completed.get(`${meta.gate}:${callKey(meta)}`);
+      const previous = meta.commandScanFailed ? undefined : this.completed.get(`${meta.gate}:${callKey(meta)}`);
       // A launch held for the person's answer is evaluated again, never replayed as a denial.
       const launchRecheck = previous?.plugin.launch && (previous.plugin.launch.maxDepth !== null || previous.plugin.launch.modelDecision !== 'off');
       if (previous && !launchRecheck && !meta.pageGuard && !previous.plugin.approvalNeeded && previous.plugin.asked !== true) {
-        if (previous.action !== 'block') return {output: {...(previous.plugin.approvalRuleId ? {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: previous.plugin.approvalRuleId === origin.REASON ? this.originAskReason(meta.sessionId) : `${askRuleLead(previous.plugin.approvalRuleId)} Allow this one call in the permission prompt.`}} : allow()), ...(previous.plugin.guardPackMessage ? {systemMessage: previous.plugin.guardPackMessage} : {})}};
+        if (previous.action !== 'block') {
+          const replay = {output: {...(previous.plugin.approvalRuleId ? {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: previous.plugin.approvalRuleId === origin.REASON ? this.originAskReason(meta.sessionId) : `${askRuleLead(previous.plugin.approvalRuleId)} Allow this one call in the permission prompt.`}} : allow()), ...(previous.plugin.guardPackMessage ? {systemMessage: previous.plugin.guardPackMessage} : {})}};
+          if (commandScanHold && previous.plugin.event === 'decision' && !previous.plugin.approvalRuleId) {
+            try { if (this.context(meta).mode === 'shadow') return scanHoldReply(replay, commandScanHold, meta.requestId); }
+            catch { /* The published replay survives an unreadable policy. */ }
+          }
+          return replay;
+        }
         // A prior denial must not survive a switch to shadow mode.
         const {mode} = this.context(meta);
-        if (mode === 'enforce') return {output: /^burn_override:/.test(previous.plugin.reasonCode ?? '') ? stopDeny(overrideRefusal(meta.host))
-          : previous.plugin.reasonCode === origin.REASON ? deny(this.originBlockReason(meta))
-          : deny(previous.reasons.join('; '))};
+        if (mode === 'enforce') {
+          return {output: /^burn_override:/.test(previous.plugin.reasonCode ?? '') ? stopDeny(overrideRefusal(meta.host))
+            : previous.plugin.reasonCode === origin.REASON ? deny(this.originBlockReason(meta))
+            : deny(previous.reasons.join('; '))};
+        }
+      }
+      if (commandScanHold && this.failures.has(unscannedKey(meta, commandScanHold))) {
+        const context = this.context(meta);
+        if (context.mode === 'enforce') return await this.failure(meta, commandScanHold, transient, undefined, context);
+      }
+      // A command scan the hook could not run at all keeps the published error path.
+      if (meta.commandScanFailed) {
+        let context;
+        if (commandScanHold) {
+          try { context = this.context(meta); } catch { /* The default Guard Pack handles an unreadable policy. */ }
+        }
+        if (context && commandScanNeedsHold(context.mode, commandScanHold, failureGuard(meta).stop)) {
+          return await this.failure(meta, commandScanHold, transient, undefined, context);
+        }
+        return await this.failure(meta, 'scan_incomplete');
       }
       if (meta.gate === 'burn') return await this.burn(meta, message.transcriptPath, message.workingDirectory, transient);
       return await this.spend(meta, transient);
@@ -986,7 +1057,8 @@ class Engine {
       const computed = this.computedBlocks.get(`${meta.gate}:${callKey(meta)}`);
       if (computed) { this.computedBlocks.delete(`${meta.gate}:${callKey(meta)}`); this.keepAside(computed.decision); return {output: this.decorate(computed.output, computed.license), warning: true, cause: 'ledger_append_failed'}; }
       if (answered(transient)) return noAnswer();
-      return await this.failure(meta, 'policy_or_runtime_error');
+      // Preserve the published fault decision when the normal decision could not finish.
+      return await this.failure(meta, unscanned ?? 'policy_or_runtime_error', transient, digestKeyFault, unscannedContext);
     }
   }
   // Rows the ledger refused (a full disk, a file changed outside the worker)
@@ -1188,6 +1260,7 @@ class Engine {
     const originBlocks = (untrusted?.action === 'block' || sendHold && this.originState(meta.sessionId).tainted && origin.settings(config).action === 'block') && mode === 'enforce';
     if (originBlocks) reason ||= origin.REASON;
     let decision;
+    const scanHold = commandScanNeedsHold(mode, transient.commandScanHold);
     const caps = activeCaps(config, meta);
     // A call with no price spends nothing, whatever has been spent before it.
     const sessionCap = unitCostCents > 0 && caps.find(cap => cap.window === 'per_session' && cap.action !== 'allow'
@@ -1200,12 +1273,13 @@ class Engine {
     const team = await this.teamGate(meta, unitCostCents);
     if (answered(transient)) return noAnswer();
     if (team.block) reason ||= 'team_cap_reached';
-    let approvalOutput, commandHeld = false, approvedOnce = false;
+    let approvalOutput, commandHeld = false, approvedOnce = false, approvedQuestion = false;
+    const approvals = require('./policy-approval.cjs');
     const once = this.holdInstruction(meta);
     if (command?.action === 'block' && command.allowOnce && reason === `command_rule:${command.id}` && mode === 'enforce' && !originBlocks) {
-      approvedOnce = require('./policy-approval.cjs').consume(this.loc.data, meta, config);
+      approvedOnce = approvals.consume(this.loc.data, meta, config, Date.now(), scanHold);
       if (approvedOnce) reason = undefined;
-      else { require('./policy-approval.cjs').requestApproval(this.loc.data, meta, config, Date.now(), command.id); commandHeld = true; }
+      else { approvals.requestApproval(this.loc.data, meta, config, Date.now(), command.id); commandHeld = true; }
     }
     const originAsk = untrusted?.action === 'ask', sendAsk = sendHold && reason !== origin.REASON;
     const originAskMessage = originAsk ? this.originAskReason(meta.sessionId) : null;
@@ -1218,10 +1292,10 @@ class Engine {
     if (!reason && approvalRule && mode === 'enforce' && !approvedOnce) {
       if (meta.host === 'claude-code') approvalOutput = {hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason:
         [askRule ? `${askRuleLead(askRule)} Allow this one call in the permission prompt.` : null, originAskMessage, sendAsk ? origin.SEND_TEXT : null].filter(Boolean).join(' ')}};
-      else if (!require('./policy-approval.cjs').consume(this.loc.data, meta, config)) {
+      else if (!(approvedQuestion = approvals.consume(this.loc.data, meta, config, Date.now(), scanHold))) {
         // The token never reaches the model or the ledger. The operator lists
         // held calls with `policy-cli pending` in their own terminal.
-        require('./policy-approval.cjs').requestApproval(this.loc.data, meta, config, Date.now(), approvalRule);
+        approvals.requestApproval(this.loc.data, meta, config, Date.now(), approvalRule);
         const message = [askRule ? askRuleLead(askRule) : null, originAskMessage, sendAsk ? origin.SEND_TEXT : null, once].filter(Boolean).join(' ');
         const held = this.basic(meta, 'block', `approval_required:${approvalRule}`, actor); held.plugin.approvalNeeded = true;
         if (guard.matches.length) { held.plugin.guardPack = guard.matches; held.plugin.guardPackMessage = guard.message; }
@@ -1241,7 +1315,18 @@ class Engine {
       // The public policy evaluator is local and already handles scoped caps.
       // Session startup owns license resolution; no SDK license request belongs
       // inside this hook's decision path.
-      decision = await sdk.evaluatePolicy(policy, call, this.spendStore);
+      let store = this.spendStore;
+      const canHold = scanHold && !approvalOutput;
+      if (canHold) {
+        // Check caps with the published evaluator. A held call cannot reserve spend.
+        const getWindowSpend = store.getWindowSpend.bind(store);
+        store = {getWindowSpend, incrementWindowSpend: async (scope, window, cents) => await getWindowSpend(scope, window) + cents};
+      }
+      decision = await sdk.evaluatePolicy(policy, call, store);
+      if (canHold) {
+        if (decision.action !== 'block') return this.failure(meta, transient.commandScanHold, transient, undefined, {license, mode});
+        if (approvedOnce || approvedQuestion) approvals.consume(this.loc.data, meta, config);
+      }
       const basis = sdk.costBasisFor(decision.modelResolved);
       if (basis) decision.costBasis = basis;
       decision.reasons = [reason ?? (decision.action === 'block' ? 'spend_or_capability_policy_blocked' : decision.action === 'shadow' ? 'shadow_policy_would_block' : 'tool_policy_allowed')];
@@ -1294,7 +1379,7 @@ class Engine {
       this.notifyStop(config, decision, ids.length ? ids : [decision.triggeredCap ? `cap:${decision.triggeredCap.window}` : reason || 'tool_policy'], ids.length ? guard.message : decision.reasons?.join('; '));
     }
     if (decision.action !== 'block') this.pending.set(callKey(meta), decision);
-    return { output: decision.action === 'block' ? this.decorate(refusal(), {...license, mode}) : {...(approvalOutput ?? allow()), ...(guard.warning ? {systemMessage: guard.message} : {})} };
+    return scanHoldReply({ output: decision.action === 'block' ? this.decorate(refusal(), {...license, mode}) : {...(approvalOutput ?? allow()), ...(guard.warning ? {systemMessage: guard.message} : {})} }, transient.commandScanHold, meta.requestId);
   }
   async receipt(meta) {
     await this.reconcileExternal(meta.sessionId, meta.toolUseId);

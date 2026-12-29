@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {Engine} = require('../runtime/engine.cjs');
 const {run, localPolicy} = require('../runtime/policy-cli.cjs');
-const {scanCommands} = require('../runtime/command-policy.cjs');
+const {MAX_SCAN_CHARS, scanCommands} = require('../runtime/command-policy.cjs');
 const {metadata, locations} = require('../runtime/common.cjs');
 const {validateCommandRules, hashPolicy} = require('../runtime/org-policy-contract.cjs');
 const {refreshOrgPolicy, pushPersonalPolicy} = require('../runtime/org-policy-refresh.cjs');
@@ -124,16 +124,33 @@ test('writes and shell commands that target plugin state or the IPC directory ar
   for (const [index, command] of ['cat src/policy-client.ts', 'git commit -m "insurance policy-approval flow"', 'grep -rn policy-status src/', 'node -p "\'approval count: \' + 3"', 'ls /usr/*/*'].entries()) {
     assert.equal(permission(await engine.handle(call(command, `lookalike-${index}`, {cwd: workspace}))), 'allow', command);
   }
-  // Oversized or pathological input never throws the scan into a fail-open.
-  // Dec 27 2026: the same 20,000 parts inside a nested command (eval, sh -c, a substitution) are bounded too.
+  // Oversized or pathological commands must finish within the bound. Check
+  // the engine's length hold and its note for a path the check cannot resolve.
   for (const [index, command] of [`rm -rf ${'a/'.repeat(9000)}z`, `ls ${'/usr/*/* '.repeat(200)}`, `echo ${'node '.repeat(70000)}`, `${'cd a;'.repeat(20000)}rm -rf /var/tmp/x`,
     `eval '${'cd a;'.repeat(20000)}ls'`, `sh -c '${'cd a;'.repeat(20000)}ls'`, `echo $(${'cd a;'.repeat(20000)}ls)`].entries()) {
-    const started = Date.now(); const result = await engine.handle(call(command, `bounded-${index}`, {cwd: workspace}));
+    const started = Date.now();
+    const result = await engine.handle(call(command, `bounded-${index}`, {cwd: workspace}));
+    const last = rows(engine).at(-1).decision;
+    if (index === 3) {
+      assert.equal(permission(result), 'deny', String(index));
+      assert.equal(last.plugin.event, 'decision', String(index));
+      assert.match(last.plugin.reasonCode, /AgentGuard STOP GP002/, String(index));
+      assert.ok(last.plugin.guardPack.some(rule => rule.id === 'GP002' && rule.action === 'stop'), String(index));
+    } else if (command.length > MAX_SCAN_CHARS) {
+      assert.equal(permission(result), 'deny', String(index));
+      assert.equal(last.plugin.event, 'fail_closed', String(index));
+      assert.equal(last.plugin.reasonCode, 'unscanned_call:command_too_long', String(index));
+    } else if (index === 0) {
+      assert.equal(permission(result), 'allow', String(index));
+      assert.equal(last.plugin.event, 'decision', String(index));
+      assert.ok(last.reasons.includes('scan_incomplete'), String(index));
+    } else {
+      assert.equal(last.plugin.event, 'decision', String(index));
+    }
     const took = Date.now() - started;
     // The times are reported on every run, so a limit that is getting close shows before it is crossed.
     t.diagnostic(`bounded input ${index}: ${took} ms of 1500`);
-    assert.ok(took < 1500, `${index}: ${took}ms`); assert.equal(rows(engine).at(-1).decision.plugin.event, 'decision', String(index));
-    void result;
+    assert.ok(took < 1500, `${index}: ${took}ms`);
   }
   assert.equal(rows(engine).filter(row => row.decision.plugin.event === 'fail_open').length, 0);
   assert.equal(permission(await engine.handle(call('', 'ordinary-write', {tool: 'Write', input: {file_path: path.join(workspace, 'notes.txt'), content: 'x'}}))), 'allow');
@@ -219,7 +236,7 @@ test('nested quantifiers and backreferences are rejected and scanned text is cap
     '(?:sudo\\s+)?rm\\s+-rf', 'git\\s+(?:-C\\s+\\S+\\s+)?push', '\\d{1,3}(?:\\.\\d{1,3}){3}', 'curl\\s+(?:-[a-zA-Z]+\\s+)*https?://', 'rm\\s+(?:-[rf]+\\s+)+/', 'npm\\s+(?:i|install)\\s.*--registry', '(?:a+b)*c']) {
     assert.deepEqual(validateCommandRules([{id: 'x', pattern, action: 'block'}]), [], pattern);
   }
-  // An accepted pattern is evaluated per line under a small cap, so one long line cannot spend the budget.
+  // An accepted pattern is evaluated on each whole line within the command bound.
   const slow = scanCommands({version: 1, commandRules: [{id: 'tail', pattern: '.*x.*y', action: 'block'}]}, 'Bash', {command: 'a'.repeat(6000) + '\nb'.repeat(3)}, {cwd: root, workspace: root});
   assert.equal(slow.commandScanIncomplete, true);
   // Splitting into lines is itself recorded, and a shell line continuation is joined before a rule sees it.

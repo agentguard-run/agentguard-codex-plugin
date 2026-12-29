@@ -63,15 +63,25 @@ for (const [name, local, team, org, action] of [
   if (action === 'off') assert.equal(result.output.systemMessage, undefined);
 });
 test('unknown branch and bounded scanner errors preserve enforce mode and scan reasons', async t => {
-  // A scan the hook could not finish keeps the call in enforce: raw-text guard
-  // matches still stop and command rules and caps apply; only history rules
-  // soften when the branch is unknown.
+  // An unknown branch still warns. Incomplete command scans now hold, and
+  // their original scanner notes are still in the signed decision.
   const {engine} = await fixture(t);
-  for (const [index, command] of ['git reset --hard HEAD', 'x'.repeat(262145)].entries()) {
-    const result = await engine.handle({meta: meta(command, String(index))}); assert.equal(permission(result), 'allow');
-    assert.equal(entries(engine).at(-1).decision.enforcementMode, 'enforce');
-    assert.match(entries(engine).at(-1).decision.plugin.guardScanReason, /^guard_/);
-    assert.ok(entries(engine).at(-1).decision.reasons.some(reason => /^guard_scan:guard_/.test(reason)));
+  for (const [id, command, verdict, scanReason, hold] of [
+    ['unknown-branch', 'git reset --hard HEAD', 'allow', 'guard_branch_unknown'],
+    ['too-long', 'x'.repeat(262145), 'deny', 'guard_scan_incomplete', 'unscanned_call:command_too_long'],
+    ['too-deep', ': ' + '$(: '.repeat(9) + 'true' + ')'.repeat(9), 'deny', 'guard_scan_incomplete', 'unscanned_call:command_depth'],
+  ]) {
+    const result = await engine.handle({meta: meta(command, id)});
+    assert.equal(permission(result), verdict);
+    const row = entries(engine).at(-1).decision;
+    assert.equal(row.enforcementMode, 'enforce');
+    assert.equal(row.plugin.guardScanReason, scanReason);
+    assert.ok(row.reasons.includes(`guard_scan:${scanReason}`));
+    if (hold) {
+      assert.equal(row.plugin.event, 'fail_closed');
+      assert.equal(row.plugin.reasonCode, hold);
+      assert.ok(row.reasons.includes('scan_incomplete'));
+    } else assert.match(result.output.systemMessage, /WARN GP004/);
   }
   assert.match((await engine.handle({meta: meta('git reset --hard HEAD', 'warned')})).output.systemMessage ?? '', /WARN GP004/);
 });

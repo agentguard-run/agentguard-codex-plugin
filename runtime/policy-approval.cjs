@@ -74,7 +74,8 @@ function pending(data, now = Date.now()) {
   }
   return list;
 }
-function consume(data, meta, config, now = Date.now()) {
+// A command already held for an incomplete scan can check a ticket without retiring it.
+function consume(data, meta, config, now = Date.now(), keep = false) {
   let files;
   try { files = fs.readdirSync(directory(data)); } catch { return false; }
   for (const name of files) {
@@ -82,12 +83,13 @@ function consume(data, meta, config, now = Date.now()) {
     const file = path.join(directory(data), name);
     try {
       const value = read(file);
-      if (value.expires < now) { fs.unlinkSync(file); continue; }
+      if (value.expires < now) { if (!keep) fs.unlinkSync(file); continue; }
       if (!value.approved || value.binding !== binding(meta, config)) continue;
       // Only the one worker consumes tickets. Retire before admitting the call.
       // The caller learns when the hold was requested: an approval given before a session was marked
       // is not the owner's answer to that mark.
-      fs.unlinkSync(file); return {created: Number.isFinite(value.created) ? value.created : null};
+      if (!keep) fs.unlinkSync(file);
+      return {created: Number.isFinite(value.created) ? value.created : null};
     } catch { /* Invalid tickets cannot grant permission. */ }
   }
   return false;
